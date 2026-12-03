@@ -178,19 +178,86 @@ def test_large_semantics_remain_exact_and_are_read_lazily(trial_inputs, monkeypa
     manifest = freeze_case(**trial_inputs)
     path = trial_inputs["output"] / manifest["inputs"]["semantic"]
     assert path.stat().st_size > 150000
+    calls, original = [], trials.validate_scene
+
+    def observed_validation(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(trials, "validate_scene", observed_validation)
     resource = trials.semantic_resource(path, digest(path))
-    calls, original = [], trials.read
-
-    def observed_read(source):
-        calls.append(source)
-        return original(source)
-
-    monkeypatch.setattr(trials, "read", observed_read)
     assert calls == []
     assert resource() == data
     assert resource() is resource()
-    assert calls == [path]
+    assert calls == [data]
     assert resource()["nodes"][0]["detail"] == data["nodes"][0]["detail"]
+
+
+def test_document_resource_hashes_the_exact_bytes_it_parses(tmp_path, monkeypatch):
+    from io import BytesIO
+    from car2lego3d import vehicle_assembly_trials as trials
+
+    path = tmp_path / "resource.json"
+    write_json(path, dict(value="frozen"))
+    expected, original_open = digest(path), Path.open
+
+    def replaced_read(source, *args, **kwargs):
+        if source == path and args == ("rb",):
+            return BytesIO(b'{"value":"unchecked"}')
+        return original_open(source, *args, **kwargs)
+
+    resource = trials.document_resource(path, expected)
+    monkeypatch.setattr(Path, "open", replaced_read)
+    with pytest.raises(ValueError, match="differs from frozen input"):
+        resource()
+    monkeypatch.undo()
+    assert resource() == dict(value="frozen")
+
+
+def test_document_resource_rejects_change_during_validation_without_caching_failure(tmp_path):
+    from car2lego3d.vehicle_assembly_trials import document_resource
+
+    path = tmp_path / "resource.json"
+    write_json(path, dict(value="frozen"))
+    original, calls = path.read_bytes(), []
+
+    def validator(data):
+        calls.append(data)
+        if len(calls) == 1:
+            write_json(path, dict(value="changed"))
+
+    resource = document_resource(path, digest(path), validator=validator)
+    with pytest.raises(ValueError, match="changed during loading"):
+        resource()
+    path.write_bytes(original)
+    assert resource() == dict(value="frozen")
+    assert len(calls) == 2
+    assert resource() is resource() and len(calls) == 2
+
+
+def test_document_resource_enforces_actual_read_limit_before_parsing(tmp_path, monkeypatch):
+    from io import BytesIO
+    from car2lego3d import vehicle_assembly_trials as trials
+
+    path = tmp_path / "resource.json"
+    path.write_bytes(b'{}')
+    original_open, requested = Path.open, []
+
+    class GrowingFile(BytesIO):
+        def read(self, size=-1):
+            requested.append(size)
+            return super().read(size)
+
+    def growing_read(source, *args, **kwargs):
+        if source == path and args == ("rb",):
+            return GrowingFile(b' ' * 100000)
+        return original_open(source, *args, **kwargs)
+
+    expected = digest(path)
+    monkeypatch.setattr(Path, "open", growing_read)
+    with pytest.raises(ValueError, match="differs from frozen input"):
+        trials.document_resource(path, expected, limit=100)()
+    assert requested == [101]
 
 
 def test_large_reference_audit_is_preserved_without_truncation(trial_inputs):

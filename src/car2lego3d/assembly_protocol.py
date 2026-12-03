@@ -3,7 +3,7 @@ import json
 from hashlib import sha256
 from jsonschema import Draft202012Validator
 
-VERSION = "assembly-tools.v12"
+VERSION = "assembly-tools.v14"
 
 def obj(properties, required=()):
     return dict(type="object", properties=properties, required=list(required), additionalProperties=False)
@@ -41,6 +41,10 @@ BUILD_OPERATIONS = [*OPERATIONS,
     ARTICULATE,
 ]
 SCHEMAS = {
+    "apply_module_plan": obj(dict(revision=I, plan=dict(type="object"), strict=B), ["revision", "plan"]),
+    "query_expanders": obj({}),
+    "expand_module": obj(dict(revision=I, expander=S, parameters=dict(type="object"),
+        matrix=M, parent=S, strict=B), ["revision", "expander", "parameters"]),
     "remember": obj(dict(text=dict(type="string", maxLength=128)), ["text"]),
     "context": obj(dict(resource=S, pointer={"type": "string"}, offset=I,
                         limit=dict(type="integer", minimum=1, maximum=400)), ["resource"]),

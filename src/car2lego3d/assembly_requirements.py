@@ -83,6 +83,8 @@ def binding_conflicts(module, binding, bindings):
 
 
 def validate_binding(graph, contract, module, roots, roles, *, bindings=None):
+    if not isinstance(contract, dict) or not isinstance(contract.get("modules"), dict):
+        raise ValueError("Vehicle module contract is missing or incomplete")
     if module not in contract.get("modules", {}):
         raise ValueError("Module is not required by this vehicle contract")
     selected = descendants(graph, roots)

@@ -72,13 +72,15 @@ def action_progress(observations, revision):
         if not record.get("ok"):
             continue
         tool, result = record.get("tool"), record.get("result", {})
-        if tool in {"edit", "build", "attach", "snap", "articulate", "graft", "bind_module", "restore_candidate"}:
+        if tool in {"edit", "build", "attach", "snap", "articulate", "graft", "expand_module", "apply_module_plan", "bind_module", "restore_candidate"}:
             row = dict(step=step, tool=tool, revision=record.get("revision_after"))
             aliases = result.get("aliases", {})
             row["aliases"] = dict(list(aliases.items())[-8:])
             row["omitted_aliases"] = max(0, len(aliases) - 8)
             if "instance" in result:
                 row["instance"] = result["instance"]
+            if tool == "apply_module_plan":
+                row.update(plan_id=result["plan_id"], resource="module_plans", pointer="/" + result["plan_id"])
             actions.append(row)
         if record.get("revision_after") == revision:
             if tool == "check":

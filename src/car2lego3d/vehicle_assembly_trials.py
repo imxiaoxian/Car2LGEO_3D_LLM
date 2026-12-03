@@ -43,11 +43,15 @@ def document_resource(path, expected_hash, *, validator=None, limit=MAX_SEMANTIC
 
     @cache
     def load():
-        if path.stat().st_size > limit or digest(path) != expected_hash:
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit or sha256(raw).hexdigest() != expected_hash:
             raise ValueError("Context resource differs from frozen input")
-        data = read(path)
+        data = json.loads(raw)
         if validator:
             validator(data)
+        if digest(path) != expected_hash:
+            raise ValueError("Context resource changed during loading")
         return data
 
     return load

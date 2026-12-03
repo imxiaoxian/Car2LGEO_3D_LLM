@@ -29,6 +29,24 @@ def test_selection_requires_prior_description_search_then_verified_query():
     assert evidence["parts"]["12345.dat"]["search"] == dict(step=0, query="wheel rim")
 
 
+def test_generator_provenance_is_not_planner_description_selection():
+    evidence = selection_evidence([dict(tool="expand_module", ok=True, result=dict(
+        expander="plate_panel.v1", instance="root/panel", manifest=dict(file="panel.json"),
+        bom=[dict(part="12345.dat", quantity=2)]))], {"12345.dat"})
+    assert evidence["status"] == "fail"
+    assert evidence["generated_parts"]["12345.dat"]["planner_description_selection"] == "unverified"
+
+
+def test_module_plan_selection_keeps_its_native_source_pointer_without_claiming_search():
+    evidence = selection_evidence([dict(tool="apply_module_plan", ok=True, result=dict(
+        plan_id="plan", resource="module_plans", pointer="/plan",
+        native_bom=[dict(part="12345.dat", quantity=2)]))], {"12345.dat"})
+    assert evidence["status"] == "fail"
+    record = evidence["generated_parts"]["12345.dat"]
+    assert record["status"] == "module_plan_owned_native_selection"
+    assert record["provenance"]["pointer"] == "/plan"
+
+
 @pytest.mark.parametrize("trace", [
     [add(), search(), query()], [query(), search(), add()],
     [search("12345"), query(), add()], [search("12345.dat wheel"), query(), add()],

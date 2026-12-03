@@ -41,6 +41,7 @@ def native_role(catalog, part):
 def selection_evidence(trace, parts):
     """Require a description search and verified query before each part is added."""
     searched, queried, introduced, evidence = {}, {}, set(), {}
+    generated = {}
     for step, row in enumerate(trace):
         if not row.get("ok"):
             continue
@@ -55,6 +56,16 @@ def selection_evidence(trace, parts):
                     searched.setdefault(name, dict(step=step, query=row["arguments"]["query"]))
         elif tool == "query_part" and result.get("status") == "pass":
             queried[result["part"]] = step
+        elif tool in {"expand_module", "apply_module_plan"}:
+            for item in result.get("bom", result.get("native_bom", [])):
+                name = item["part"]
+                if name in parts and name not in introduced:
+                    introduced.add(name)
+                    generated[name] = dict(step=step,
+                        provenance={key: result[key] for key in
+                            ("expander", "manifest", "instance", "plan_id", "resource", "pointer") if key in result},
+                        status="generator_owned_native_selection" if tool == "expand_module" else "module_plan_owned_native_selection",
+                        planner_description_selection="unverified")
         if tool not in {"build", "edit", "attach"}:
             continue
         operations = row["arguments"].get("operations", [row["arguments"]])
@@ -68,6 +79,7 @@ def selection_evidence(trace, parts):
                 status="pass" if selected else "fail")
     issues = [name for name in sorted(parts) if evidence.get(name, {}).get("status") != "pass"]
     return dict(status="fail" if issues else "pass", missing_prior_selection=issues, parts=evidence,
+        **(dict(generated_parts=generated) if generated else {}),
         scope="Observed description search and native query before placement; not unseen-part generalization")
 
 

@@ -208,6 +208,20 @@ def test_first_context_navigates_exact_placements_without_embedding_them(tmp_pat
     assert recovered == operation
 
 
+def test_recovery_requires_same_arguments_and_separates_transport_availability():
+    from scripts.probe_connector_module import recovered_errors
+    trace = [
+        dict(step=0, decision=dict(tool="query_part", arguments_json='{"part":"a.dat"}'), observation=dict(ok=False)),
+        dict(step=1, decision=dict(tool="query_part", arguments_json='{"part":"b.dat"}'), observation=dict(ok=True)),
+        dict(step=2, decision=dict(tool="planner_error"),
+             observation=dict(ok=False, failure_kind="planner_unavailable")),
+        dict(step=3, decision=dict(tool="query_part", arguments_json='{"part":"c.dat"}'), observation=dict(ok=True)),
+        dict(step=4, decision=dict(tool="query_part", arguments_json='{"part":"a.dat"}'), observation=dict(ok=True)),
+    ]
+    assert recovered_errors(trace) == [dict(failed_step=0, recovered_step=4, tool="query_part"),
+        dict(failed_step=2, recovered_step=3, tool="planner_error", scope="planner_transport_available_again")]
+
+
 def test_completion_instruction_requires_actual_vehicle_contract(tmp_path):
     tools = AssemblyTools(tmp_path, tmp_path / "native")
     agent = AssemblyAgent(tools, ScriptedPlanner([]), {})

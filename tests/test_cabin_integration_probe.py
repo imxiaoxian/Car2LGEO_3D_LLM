@@ -1,6 +1,7 @@
 """Guard integration evidence; synthetic reports do not establish native assembly."""
 from copy import deepcopy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -115,6 +116,72 @@ def test_local_evidence_never_certifies_whole_vehicle(cabin):
     assert result["linked_pose_count"] == 9 and result["rolling_pose_count"] == 324
     assert result["vehicle_completion_ready"] is False
     assert result["steering_wheel_linkage"] == result["semantic_roles"] == result["appearance"] == "unverified"
+
+
+@pytest.mark.parametrize("description,accepted", [
+    ("Car Steering Wheel 2D", True),
+    ("~Car Steering Wheel", True),
+    ("Technic Steering Wheel Small", True),
+    ("Technic Steering Wheel Yoke with Axle Hole and Hollow Stud", True),
+    ("Car Steering Wheel Stand", False),
+    ("Car Steering Wheel Holder 2 x 2", False),
+    ("Technic Steering Wheel Bearing with 2 Pegholes", False),
+    ("Technic Steering Wheel Hub with Brake Disc", False),
+    ("Tractor Chassis with Steering Wheel and Steering Linkage", False),
+    ("Brick 2 x 2", False),
+])
+def test_native_wheel_description_excludes_accessories(cabin, description, accepted):
+    tools = cabin[0]
+    (tools.directory / "handwheel.dat").write_text("0 " + description + "\n", encoding="utf-8")
+    result = probe.evidence(*cabin)
+    assert ("steering_wheel_requires_native_steering_wheel:handwheel" not in result["issues"]) == accepted
+
+
+@pytest.mark.parametrize("header", ["Car Steering Stand and Wheel (Complete)",
+                                    "Car Steering Wheel Holder 2 x 2 (Complete)"])
+def test_complete_native_wheel_shortcut_requires_actual_wheel(cabin, header):
+    tools = cabin[0]
+    (tools.directory / "handwheel.dat").write_text(
+        f"0 {header}\n0 !LDRAW_ORG Shortcut UPDATE 2009-01\n"
+        "1 16 0 0 0 1 0 0 0 1 0 0 0 1 stand.dat\n"
+        "1 0 0 -26.32 -0.24 0 0 1 -0.8 0.6 0 -0.6 -0.8 0 wheel.dat\n", encoding="utf-8")
+    (tools.directory / "stand.dat").write_text("0 ~Car Steering Wheel Stand\n", encoding="utf-8")
+    wheel = tools.directory / "wheel.dat"
+    wheel.write_text("0 ~Car Steering Wheel\n", encoding="utf-8")
+    result = probe.evidence(*cabin)
+    assert result["status"] == "pass"
+    assert [row["part"] for row in result["geometry"]["steering_wheel_components"]["handwheel"]] == [
+        "handwheel.dat", "wheel.dat"]
+    assert result["semantic_roles"] == result["steering_wheel_linkage"] == "unverified"
+    wheel.write_text("0 Car Steering Wheel Stand\n", encoding="utf-8")
+    assert "steering_wheel_requires_native_steering_wheel:handwheel" in probe.evidence(*cabin)["issues"]
+
+
+def test_complete_label_cannot_substitute_for_native_shortcut(cabin):
+    tools = cabin[0]
+    path = tools.directory / "handwheel.dat"
+    path.write_text("0 Car Steering Stand and Wheel (Complete)\n0 !LDRAW_ORG Part\n"
+                   "1 16 0 0 0 1 0 0 0 1 0 0 0 1 wheel.dat\n", encoding="utf-8")
+    (tools.directory / "wheel.dat").write_text("0 Car Steering Wheel 2D\n", encoding="utf-8")
+    assert "steering_wheel_requires_native_steering_wheel:handwheel" in probe.evidence(*cabin)["issues"]
+    path.write_text(path.read_text().replace("!LDRAW_ORG Part", "!LDRAW_ORG Shortcut"), encoding="utf-8")
+    (tools.directory / "wheel.dat").write_text(
+        "0 Car Steering Stand and Wheel (Complete)\n0 !LDRAW_ORG Shortcut\n"
+        "1 16 0 0 0 1 0 0 0 1 0 0 0 1 handwheel.dat\n", encoding="utf-8")
+    assert probe.steering_wheel_components(tools.catalog.library, "handwheel.dat") == []
+
+
+@pytest.mark.parametrize("part,accepted", [("3829c01.dat", True), ("30640c01.dat", True),
+    ("30663.dat", True), ("3829a.dat", False), ("30640.dat", False),
+    ("11949.dat", False), ("35189.dat", False)])
+def test_installed_native_steering_parts(part, accepted):
+    from car2lego3d.part_library import PartLibrary
+    root = Path("D:/lego/Studio 2.0/ldraw")
+    if not root.is_dir():
+        pytest.skip("Installed native Studio library required")
+    library = PartLibrary(root)
+    assert bool(probe.steering_wheel_components(library, part)) == accepted
+    assert library.dependency_record()["files"]
 
 
 @pytest.mark.parametrize("fault,expected", [

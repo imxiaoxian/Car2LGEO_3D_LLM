@@ -69,6 +69,7 @@ def extract_module(assembly, section):
 def embedded_packages(path, output):
     """Extract only LDraw dependencies into this project's cache, never the corpus."""
     output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
     manifest = []
     with ZipFile(path) as archive:
         for info in archive.infolist():

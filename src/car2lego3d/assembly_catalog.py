@@ -224,9 +224,10 @@ class NativeCatalog:
                                              ("collider", "collider", ".col", self.boxes)):
             try:
                 path = self.evidence(name, folder, suffix)
-                data = loader(name)
+                raw = path.read_bytes()
+                data = parse_connections(raw) if key == "connectors" else collider_records(raw)
                 record[key] = True
-                record["hashes"][key] = sha256(path.read_bytes()).hexdigest()
+                record["hashes"][key] = sha256(raw).hexdigest()
                 record["evidence_sources"][key] = str(path)
                 if key == "connectors":
                     record["ports"] = [asdict(p) for p in data]
@@ -237,9 +238,11 @@ class NativeCatalog:
         return record
 
 
-def world_ports(nodes, catalog):
+def world_ports(nodes, catalog, checkpoint=None):
     result, unknown = [], []
     for n in nodes:
+        if checkpoint:
+            checkpoint()
         m = np.asarray(n["world"])
         try:
             ports = catalog.ports(n["part"])
@@ -256,14 +259,16 @@ def world_ports(nodes, catalog):
     return result, unknown
 
 
-def connections(nodes, catalog):
-    ports, unknown = world_ports(nodes, catalog)
+def connections(nodes, catalog, checkpoint=None):
+    ports, unknown = world_ports(nodes, catalog, checkpoint)
     edges = []
     def edge(a, b):
         edges.append(dict(a=a[0], b=b[0], port_a=a[1].id, port_b=b[1].id, kind=f"{a[1].kind}:{b[1].kind}", evidence="native-port-match.v1"))
     if ports:
         tree = cKDTree([p[2] for p in ports])
-        for i, j in sorted(tree.query_pairs(.25)):
+        for index, (i, j) in enumerate(sorted(tree.query_pairs(.25))):
+            if checkpoint and index % 256 == 0:
+                checkpoint()
             a, b = ports[i], ports[j]
             if a[0] == b[0] or a[1].kind == b[1].kind == "axle" or not compatible(a[1], b[1]):
                 continue
@@ -276,6 +281,8 @@ def connections(nodes, catalog):
             radii = np.array([p[1].length / 2 for p in shafts])
             tree = cKDTree(centres)
             for i, a in enumerate(shafts):
+                if checkpoint:
+                    checkpoint()
                 for j in tree.query_ball_point(centres[i], radii[i] + radii.max() + .25):
                     if j > i and a[0] != shafts[j][0] and shaft_match(a, shafts[j]):
                         edge(a, shafts[j])
@@ -392,14 +399,18 @@ def colliders_intersect(boxes, other_boxes):
     return False
 
 
-def validate(graph, catalog, collision_limit=100):
+def validate(graph, catalog, collision_limit=100, *, checkpoint=None):
+    if checkpoint:
+        checkpoint()
     nodes = [n for n in graph["instances"] if n["kind"] == "part"]
-    edges, unknown = connections(nodes, catalog)
+    edges, unknown = connections(nodes, catalog, checkpoint)
     connector_unknown = list(unknown)
     geometry_unknown = []
     geometry, collisions, invalid = {}, [], []
     surfaces = {}
     for n in nodes:
+        if checkpoint:
+            checkpoint()
         m = np.asarray(n["world"])
         if not rigid(m, tolerance=.002):
             invalid.append(n["id"])
@@ -423,6 +434,8 @@ def validate(graph, catalog, collision_limit=100):
     # Sweep along X before SAT so full vehicle checks do not compare every pair.
     active = []
     for identity, (boxes, low, high) in sorted(geometry.items(), key=lambda x: x[1][1][0]):
+        if checkpoint:
+            checkpoint()
         active = [(i, g) for i, g in active if g[2][0] > low[0] + .35]
         for other, (other_boxes, lo, hi) in active:
             if np.any(np.minimum(high, hi) - np.maximum(low, lo) <= .35):
@@ -440,6 +453,8 @@ def validate(graph, catalog, collision_limit=100):
         adjacency[e["b"]].add(e["a"])
     components, remaining = [], set(adjacency)
     while remaining:
+        if checkpoint:
+            checkpoint()
         pending, component = [min(remaining)], set()
         while pending:
             p = pending.pop()

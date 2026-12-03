@@ -108,14 +108,19 @@ def voxelize(mesh, length_studs=32, up_axis="z", yaw=0, color=None):
                    "cell_mm": [8, 8, 3.2], "fill": "trimesh solid fill; largest face-connected voxel component"}
 
 
-def pack(cells):
+def pack(cells, *, allow_rotated=True, checkpoint=None):
+    if checkpoint:
+        checkpoint()
     remaining = dict(cells)
     owners = {}
     plates = []
     candidates = [(part, w, d, rotate) for part, (w0, d0) in PARTS.items()
-                  for w, d, rotate in ([(w0, d0, False)] if w0 == d0 else [(w0, d0, False), (d0, w0, True)])]
+                  for w, d, rotate in ([(w0, d0, False)] if w0 == d0 or not allow_rotated
+                                       else [(w0, d0, False), (d0, w0, True)])]
     order = sorted(cells, key=lambda p: (p[2], p[1] if p[2] % 2 == 0 else p[0], p[0] if p[2] % 2 == 0 else p[1]))
-    for x, y, z in order:
+    for index_in_order, (x, y, z) in enumerate(order):
+        if checkpoint and index_in_order % 256 == 0:
+            checkpoint()
         if (x, y, z) not in remaining:
             continue
         color = remaining[(x, y, z)]

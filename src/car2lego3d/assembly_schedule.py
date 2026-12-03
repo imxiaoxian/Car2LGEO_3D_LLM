@@ -226,7 +226,9 @@ class ModuleScheduler:
             self.save(name)
             scoped = deepcopy(self.mission)
             scoped["module_task"] = {key: task[key] for key in ("id", "dependencies", "requirement")}
-            scoped["module_task"].update(goal="Build and bind this real module; inspect three structural candidates. "
+            scoped["module_task"].update(goal="Plan module generation/reuse with apply_module_plan and its common-scale "
+                "native interfaces (guide:/module_plan); use bounded part operations for missing mechanisms and repairs. "
+                "Bind this real module and inspect three structural candidates. "
                 "Preserve existing modules; connect to their interfaces. Unknown evidence blocks completion.",
                 prerequisite_bindings={dep: self.tools.module_bindings.get(dep) for dep in task["dependencies"]})
             if task.get("measurement"):

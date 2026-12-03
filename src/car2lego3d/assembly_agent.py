@@ -58,7 +58,7 @@ def wire_json(value):
 
 
 DECISION_TOKENS = 256
-CONTEXT_VERSION = "assembly-context.v24"
+CONTEXT_VERSION = "assembly-context.v27"
 
 
 def planner_context_contract(backend, *, shared_text=False):
@@ -78,6 +78,7 @@ def planner_context_contract(backend, *, shared_text=False):
 
 def context_guide():
     """Small navigable signatures derived from the actual executor schemas."""
+    from .assembly_module_plan import contract as module_plan_contract
     def shape(schema):
         if "const" in schema:
             return wire_json(schema["const"])
@@ -119,7 +120,9 @@ def context_guide():
             "Reuse an existing subassembly with build/edit clone(source,parent?,matrix,alias?). matrix is the new parent-local placement. Descendant IDs are returned in clones[].instances and edit independently. Internal descendant joints are preserved; the source root joint is omitted because its support lies outside the copy. Mount and articulate the new root at verified native contacts, then recheck the combined assembly and motion. No source acceptance or vehicle bindings are copied.",
             "Bind actual roles with bind_module; check and motion; save a real trial with candidate. Compare three distinct passing structures, restore the selected trial, then recheck and export before finish. Repair at most three times per module; otherwise preserve a diagnostic draft.",
             "After a structural check, call preview to inspect six actual native-part views before extending or finalizing the build. Geometry or colours missing means no visual pass. A preview is a current observation, not independent appearance acceptance. Vision inputs identify ACTUAL assembly separately from REFERENCE images.",
-            "Match vehicle_contract.detail_standard and required roles. Baseline-excluded real-car details are optional. Missing geometry, connectors or required interfaces remain unverified; export success is not vehicle or appearance acceptance."],
+            "Match vehicle_contract.detail_standard and required roles. Baseline-excluded real-car details are optional. Missing geometry, connectors or required interfaces remain unverified; export success is not vehicle or appearance acceptance.",
+            "Plan at module level: apply_module_plan executes a bounded module DAG with native interfaces and common size envelopes. Read guide:/module_plan. query_expanders lists implemented generators; expand_module emits a single module's native leaves. Do not enumerate thousands of part poses. Reused corpus geometry has no inferred joints or motion acceptance. Bind actual roles, validate surrounding collisions, full motion, pixels and exports. Expansion alone is not vehicle acceptance."],
+        module_plan=module_plan_contract(),
         tool_usage={"retrieve": "query searches names/tags, not geometric role labels. types contains vehicle body categories; omit it unless known. Empty results include diagnostics and do not relax held-out exclusions."},
         tools={**{name: signature(schema) for name, schema in SCHEMAS.items()}, "finish": "no arguments: {}"},
         operations={schema["properties"]["op"]["const"]: signature(schema) for schema in OPERATIONS},
@@ -131,9 +134,10 @@ def execution_hash():
              "assembly_catalog.py", "assembly_corpus.py", "native_ports.py", "assembly_vehicle_context.py",
              "assembly_requirements.py", "baseline_detail.py", "delivery_targets.py", "assembly_module_review.py", "assembly_evidence.py",
              "assembly_inspection.py", "assembly_search.py", "assembly_axial.py", "assembly_motion.py", "assembly_linkage.py", "assembly_materials.py", "part_library.py", "ldraw_document.py",
-             "assembly_schedule.py", "assembly_candidates.py", "assembly_recovery.py", "assembly_mounts.py", "assembly_layout.py", "job_runtime.py",
+             "assembly_schedule.py", "assembly_candidates.py", "assembly_recovery.py", "assembly_checkpoint.py", "assembly_mounts.py", "assembly_layout.py", "job_runtime.py",
              "assembly_prompt_codec.py", "assembly_reference_context.py", "bricklayer_audit.py", "assembly_presentation.py",
-             "assembly_website.py", "shape_evidence.py")
+             "assembly_website.py", "vehicle_assembly_trials.py", "shape_evidence.py", "assembly_expansion.py", "assembly_module_plan.py",
+             "assembly_vehicle_recipes.py", "lego.py")
     identity = {name: digest(Path(__file__).with_name(name)) for name in files}
     identity["render_assembly_preview.py"] = digest(ROOT / "scripts/render_assembly_preview.py")
     try:
@@ -390,7 +394,8 @@ class AssemblyAgent:
                 if self.finish_check else " Vehicle tasks also require module_progress completion_ready=true."
                 if self.tools.vehicle_contract else ""),
             task=task, navigation=navigation,
-            resources=["guide", "skill", "protocol", *self.mission, "graph", "observation", "observations", "error"],
+            resources=["guide", "skill", "protocol", *self.mission, "graph", "module_plans", "module_expansions",
+                       "observation", "observations", "error"],
             note=json.loads(self.note_path.read_text(encoding="utf-8"))["text"] if self.note_path.is_file() else "",
             state=dict(revision=graph["revision"], instances=len(graph["instances"])),
             memory=memory, last=last, remaining_steps=remaining)
@@ -417,7 +422,7 @@ class AssemblyAgent:
                     if self.tools.vehicle_contract else [])]
         vehicle = getattr(self.backend, "vehicle_context", None)
         if vehicle:
-            from .assembly_inspection import planning_evidence
+            from .assembly_inspection import graph_summary, planning_evidence
             from .assembly_vehicle_context import module_vehicle_context
             read_streak = 0
             for record in reversed(history):
@@ -431,31 +436,34 @@ class AssemblyAgent:
             scoped_vehicle = module_vehicle_context(vehicle, self.mission["module_task"]) if self.finish_check else vehicle
             guide = context_guide()
             specialized = {
+                0: "Use inline task/evidence first; read specific reference pointers for unresolved rules.",
+                1: "Retrieve up to three structures; query_module bounds/interfaces, or search_parts/query_part to construct alternatives. Empty results are not candidates; retrieve.types filters vehicle categories.",
+                2: "Use build for bounded repairs: batch module/add/attach/snap/articulate with observed ports. "
+                    "@aliases exist only in that call; reuse returned real IDs. After success, check, motion, preview, export, finish. "
+                    "Derive joints at native contacts; fixed supports stay outside moving subtrees, door glass moves with its panel. "
+                    "Rolling spans 360 degrees. Full rules: guide:/workflow/2.",
                 4: "For uncertain mounts use search_mounts on observed ports; bounded search is not proof of absence. Read guide:/workflow/4 before use.",
                 5: "Use axial_clearance for geometric straight release paths; blocked paths do not prove friction, retention or load. Read guide:/workflow/5 before use.",
                 6: "Use axial_motion for whole modules AND descendant shaft/bush/hub cuts at sampled joint poses. Internal parts may release independently; retain unknowns. Read guide:/workflow/6 before use.",
                 7: "Closed contacts: use linkage_motion for driver/passive joints and optional rolling. Ordinary motion and vehicle gates still apply. Read guide:/workflow/7 before use.",
                 8: "Clone subassemblies with independent IDs; acceptance and root joints are not copied. Recheck combined assembly and motion. Read guide:/workflow/8 before use.",
+                12: "Use apply_module_plan for module DAGs with native interfaces and common size envelopes; guide:/module_plan. query_expanders lists generators. Bind/check motion, preview and export separately.",
             }
             payload.update(vehicle=scoped_vehicle,
                 tool_signatures=guide["tools"], operation_signatures=guide["operations"],
                 build_operation_signatures=guide["build_operations"],
                 workflow=[specialized.get(i, item) for i, item in enumerate(guide["workflow"])], tool_usage=guide["tool_usage"],
-                known_evidence=planning_evidence(self.tools.context_resources["observations"], graph["revision"]),
-                assembly_guidance="Follow workflow directly; full skill/protocol resources resolve specific uncertainties. "
-                    "Reuse known_evidence parts, modules, retrievals and part_searches; do not re-read numbered observation pages for these results. "
-                    "Use query_module to compare retrieved candidates before grafting. Module names end .ldr. "
-                    "Batch module and part creation using alias and @alias parent/instance references within one edit. "
-                    "Use known_evidence.diagnostics for collision pairs and seating proposals; check its revision/current flag. "
-                    "context_pages retain recent read snapshots with source revision; full reports remain addressable. "
-                    "Joint rotations use degrees: rolling needs a full 360-degree span, not +/-pi. "
-                    "Build and check the next grounded module after inspecting its interfaces; repeated planning without placement is not progress.",
+                known_evidence=planning_evidence(self.tools.context_resources["observations"], graph["revision"],
+                    active_parts=[node["part"] for node in graph["instances"] if node["kind"] == "part"]),
+                assembly_guidance="Reuse known_evidence; memory_window identifies omissions in the full observations resource. "
+                    "Check diagnostics revision/current and context_pages source revision before replay. "
+                    "Query retrieved modules before grafting. Module names end .ldr; @aliases are local to one edit/build. "
+                    "Angles use degrees; rolling spans 360. Inspect interfaces, then build/check the next grounded module. "
+                    "Full skill/protocol resources resolve specific uncertainties.",
                 consecutive_read_only_decisions=read_streak,
                 image_inputs=[scoped_vehicle["contact_sheet"], *payload.get("image_inputs", [])],
                 recent_history=[self.history_summary(record) for record in list(history)[-4:]],
-                graph_summary=dict(bom=self.tools.assembly.bom(),
-                    instances=graph["instances"][-100:], joints=graph["joints"],
-                    omitted_instances=max(0, len(graph["instances"])-100)))
+                graph_summary=graph_summary(self.tools, graph))
             payload["action_progress"] = action_progress(self.tools.context_resources["observations"], graph["revision"])
             for record in reversed(history):
                 if record["decision"]["tool"] == "view_reference" and record["observation"]["ok"]:
@@ -464,7 +472,7 @@ class AssemblyAgent:
                     break
             return pack_payload(payload)
         if self.contract["planner_context"]["profile"] == "object-scoped.v1":
-            from .assembly_inspection import planning_evidence
+            from .assembly_inspection import graph_summary, planning_evidence
             guide = context_guide()
             payload["instruction"] = payload["instruction"].replace(
                 "Use memory,last; read guide:/start if unread; reuse signatures.",
@@ -475,11 +483,15 @@ class AssemblyAgent:
                 payload["task"] = request
             payload.update(tool_signatures=guide["tools"], operation_signatures=guide["operations"],
                 build_operation_signatures=guide["build_operations"],
-                known_evidence=planning_evidence(self.tools.context_resources["observations"], graph["revision"]),
+                known_evidence=planning_evidence(self.tools.context_resources["observations"], graph["revision"],
+                    active_parts=[node["part"] for node in graph["instances"] if node["kind"] == "part"]),
                 action_progress=action_progress(self.tools.context_resources["observations"], graph["revision"]),
-                graph_summary=dict(bom=self.tools.assembly.bom(), instances=graph["instances"][-100:],
-                    joints=graph["joints"], omitted_instances=max(0, len(graph["instances"]) - 100)),
-                assembly_guidance="Build a grounded connected subassembly with observed native connectors. "
+                graph_summary=graph_summary(self.tools, graph),
+                assembly_guidance="Plan modules with apply_module_plan: generation/reuse, a dependency DAG, "
+                    "native interface anchors and one object envelope; full contract guide:/module_plan. "
+                    "Use bounded part operations for missing mechanisms and repairs. "
+                    "memory_window reports omitted evidence; full observations remain addressable. "
+                    "Build a grounded connected subassembly with observed native connectors. "
                     "graph_summary.joints retains all current joint IDs, axes, pivots and limits. "
                     "Use known_evidence.diagnostics.module_task and linkage_motion for remaining issues and failed contacts; "
                     "revision matches alone do not certify native evidence freshness. "

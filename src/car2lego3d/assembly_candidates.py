@@ -99,12 +99,20 @@ def capture(tools, revision, module, label):
 
 
 def records(tools, module):
+    from .assembly_checkpoint import validate_assets
     result = []
     for path in sorted(folder(tools, module).glob("*/candidate.json")):
         record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("id") != path.parent.name or record.get("module") != module:
+            raise ValueError("Candidate identity differs from its local directory")
         snapshot = path.parent / "state.json"
         record["current"] = (snapshot.is_file() and digest(snapshot) == record["snapshot_sha256"]
             and files_current(record["measurement"].get("native_evidence")))
+        if record["current"]:
+            try:
+                validate_assets(tools.directory, json.loads(snapshot.read_text(encoding="utf-8")))
+            except (ValueError, OSError):
+                record["current"] = False
         result.append(record)
     return result
 
@@ -131,11 +139,6 @@ def restore(tools, revision, module, candidate):
         raise ValueError("Candidate snapshot or native evidence is missing or changed")
     if surroundings(tools, module) != record["surroundings"]:
         raise ValueError("Surrounding assembly changed; restoring this trial would discard other module work")
-    from .assembly_graph import Assembly
-    from .assembly_catalog import NativeCatalog
     state = json.loads((folder(tools, module) / candidate / "state.json").read_text(encoding="utf-8"))
-    assembly = Assembly(state["text"], state["source_sha256"])
-    assembly.revision, assembly.joints = revision + 1, state["joints"]
-    tools.assembly, tools.module_bindings = assembly, state["module_bindings"]
-    tools.catalog = NativeCatalog(tools.catalog_root, [tools.directory / p for p in state["packages"]])
-    return dict(module=module, candidate=candidate, revision=assembly.revision, checks="required")
+    tools.restore_state(dict(state, revision=revision + 1))
+    return dict(module=module, candidate=candidate, revision=tools.assembly.revision, checks="required")

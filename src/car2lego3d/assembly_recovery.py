@@ -6,6 +6,7 @@ import shutil
 
 from .assembly_requirements import binding_conflicts, identity
 from .common import digest, write_json
+from .assembly_checkpoint import checkpoint_files, copy_assets, local_path, validate_assets
 
 
 def read(path):
@@ -22,9 +23,9 @@ def completed_history(source, schedule):
         previous = Path(record.get("source", "")).resolve()
         hashes = record.get("source_files", {})
         if (record.get("schema") != "assembly-revision-recovery.v1" or previous in seen
-                or set(hashes) != {"state.json", "module-tasks.json"}
+                or not {"state.json", "module-tasks.json"} <= hashes.keys()
                 or hashes["state.json"] != digest(source / "state.json")
-                or any(not (previous / name).is_file() or digest(previous / name) != expected
+                or any(not local_path(previous, name).is_file() or digest(local_path(previous, name)) != expected
                     for name, expected in hashes.items())):
             break
         old = read(previous / "module-tasks.json")
@@ -74,12 +75,14 @@ def resume_arguments(directory, artifacts):
                     or source.parts[-2:] != ("03-lego", "agent")
                     or not launch.is_file() or digest(launch) != pending.get("source_launch_sha256")
                     or not isinstance(pending.get("source_files"), dict)
-                    or set(pending["source_files"]) != {"state.json", "module-tasks.json"}):
+                    or not {"state.json", "module-tasks.json"} <= pending["source_files"].keys()):
                 raise ValueError("Invalid pending assembly recovery source")
             for name, expected in pending["source_files"].items():
-                if (name not in {"state.json", "module-tasks.json"} or not (source / name).is_file()
-                        or digest(source / name) != expected):
+                if (not local_path(source, name).is_file()
+                        or digest(local_path(source, name)) != expected):
                     raise ValueError("Pending assembly recovery checkpoint changed")
+            if pending["source_files"] != checkpoint_files(source):
+                raise ValueError("Pending assembly recovery asset inventory changed")
             # Discard no evidence: fork again from the immutable, validated source.
             return resume_arguments(directory, source.parent.parent)
         raise ValueError("历史装配缺少完整启动记录，需迁移到新修订后恢复。")
@@ -112,10 +115,9 @@ def resume_arguments(directory, artifacts):
         if not source.is_relative_to(directory) or not source.is_file() or digest(source) != expected:
             raise ValueError("装配输入已改变或缺失，不能沿用旧检查点：" + source.name)
     if record["execution_hash"] != execution_hash():
-        source_files = {name: digest(output / name) for name in ("state.json", "module-tasks.json")
-            if (output / name).is_file()}
-        if set(source_files) != {"state.json", "module-tasks.json"}:
+        if any(not (output / name).is_file() for name in ("state.json", "module-tasks.json")):
             raise ValueError("Assembly recovery source has an incomplete checkpoint")
+        source_files = checkpoint_files(output)
         target = directory / "revisions" / ("assembly-recovery-" + uuid4().hex) / "artifacts"
         for folder in ("00-recipe", "01-image", "02-mesh", "02-shape"):
             if (artifacts / folder).is_dir():
@@ -141,7 +143,6 @@ def resume_arguments(directory, artifacts):
 
 
 def seed_checkpoint(tools, source, mission, planner, snapshot, request):
-    from .assembly_graph import Assembly
     from .job_runtime import executing, owns_assembly_revision
     source, request = Path(source).resolve(), Path(request).resolve()
     if source == tools.directory or tools.directory.is_relative_to(source) or source.is_relative_to(tools.directory):
@@ -160,13 +161,11 @@ def seed_checkpoint(tools, source, mission, planner, snapshot, request):
     for key in ("request", "specifications", "semantic", "references", "vehicle_contract", "detail_standard", "shape_evidence"):
         if contract["mission"].get(key) != mission.get(key):
             raise ValueError("Recovery vehicle inputs changed: " + key)
-    if state.get("packages") or state.get("source_archive"):
-        raise ValueError("Checkpoint recovery currently supports native independent assemblies only")
-    before = {name: digest(source / name) for name in ("state.json", "module-tasks.json")}
+    before = checkpoint_files(source)
     completion_tasks, completion_history = completed_history(source, schedule)
-    assembly = Assembly(state["text"], state["source_sha256"])
-    assembly.revision, assembly.joints = state["revision"], state["joints"]
-    tools.assembly, tools.module_bindings = assembly, deepcopy(state.get("module_bindings", {}))
+    migrated, assets = copy_assets(source, tools.directory, state, checkpoint=tools.checkpoint)
+    tools.restore_state(migrated)
+    assembly = tools.assembly
     from .assembly_mounts import wheel_mount_issues
     from .assembly_requirements import descendants
     graph = assembly.graph()
@@ -200,8 +199,11 @@ def seed_checkpoint(tools, source, mission, planner, snapshot, request):
     if quarantined:
         tools.assembly.revision += 1
     tools.save()
+    if checkpoint_files(source) != before:
+        raise ValueError("Source checkpoint changed during recovery")
     record = dict(schema="assembly-revision-recovery.v1", source=str(source), source_files=before,
         source_execution_hash=contract["execution_hash"], source_input_hash=schedule["input_hash"],
+        asset_transfer=assets,
         planner=planner, snapshot=snapshot, source_revision=state["revision"],
         original_schedule=schedule, rechecked_candidates=[], carried_modules=[],
         completion_tasks=completion_tasks, completion_history=completion_history,
@@ -247,12 +249,12 @@ def restore_safe_boundary(scheduler, recovery, measurements):
             if digest(state_path) != record["snapshot_sha256"]:
                 raise ValueError("Recovery boundary snapshot changed")
             state = read(state_path)
+            validate_assets(tools.directory, state)
             assembly = Assembly(state["text"], state["source_sha256"])
             assembly.revision, assembly.joints = state["revision"], state["joints"]
             trial = SimpleNamespace(assembly=assembly, module_bindings=state.get("module_bindings", {}))
             candidate = assembly.graph()
-            unchanged = (not state.get("packages") and not state.get("source_archive")
-                and all(module_signature(trial, key) == value for key, value in signatures.items())
+            unchanged = (all(module_signature(trial, key) == value for key, value in signatures.items())
                 and all(nodes.get(n["id"]) == semantic_node(n) for n in candidate["instances"])
                 and all(graph["joints"].get(key) == value for key, value in candidate["joints"].items())
                 and all(tools.module_bindings.get(key) == value for key, value in trial.module_bindings.items()))
@@ -260,21 +262,24 @@ def restore_safe_boundary(scheduler, recovery, measurements):
                 rejected.append(dict(file=str(state_path), reason="would_change_completed_or_retained_geometry"))
                 continue
             options.append((len(candidate["instances"]), state["revision"], str(state_path), state))
-    original_assembly, original_bindings = tools.assembly, tools.module_bindings
+    original_state = read(tools.directory / "state.json")
+    original_assembly = tools.assembly
+    original_bindings = deepcopy(tools.module_bindings)
     for _, _, path, state in sorted(options, key=lambda item: item[:3], reverse=True):
         assembly = Assembly(state["text"], state["source_sha256"])
         assembly.revision, assembly.joints = original_assembly.revision + 1, deepcopy(state["joints"])
-        tools.assembly, tools.module_bindings = assembly, deepcopy(state["module_bindings"])
+        trial_state = dict(state, revision=original_assembly.revision + 1)
         try:
+            tools.restore_state(trial_state)
             checked = {name: module_check(tools, name) for name in completed}
         finally:
-            tools.assembly, tools.module_bindings = original_assembly, original_bindings
+            tools.restore_state(original_state)
         if any(result["status"] != "pass" for result in checked.values()):
             rejected.append(dict(file=path, reason="current_checker_rejected_boundary",
                 statuses={name: result["status"] for name, result in checked.items()}))
             continue
         kept = {n["id"] for n in assembly.graph()["instances"]}
-        tools.assembly, tools.module_bindings = assembly, deepcopy(state["module_bindings"])
+        tools.restore_state(trial_state)
         tools.save()
         measurements.update(checked)
         recovery["safe_boundary"] = dict(status="restored", file=path, sha256=digest(Path(path)),
@@ -299,14 +304,15 @@ def recheck_seed(scheduler, recovery):
             continue
         for path in sorted((source / "module-candidates" / name).glob("*/candidate.json")):
             old = read(path)
+            if old.get("id") != path.parent.name or old.get("module") != name:
+                raise ValueError("Recovery candidate identity differs from its local directory")
             state_path = path.parent / "state.json"
             if digest(state_path) != old["snapshot_sha256"]:
                 raise ValueError("Recovery candidate snapshot changed")
             state = read(state_path)
-            if state.get("packages") or state.get("source_archive"):
-                raise ValueError("Recovery candidate has unsupported external dependencies")
             trial_path = tools.directory / "recovery-trials" / name / old["id"]
-            write_json(trial_path / "state.json", state)
+            trial_state, _ = copy_assets(source, trial_path, state, checkpoint=tools.checkpoint)
+            write_json(trial_path / "state.json", trial_state)
             trial = AssemblyTools(trial_path, tools.catalog_root)
             trial.checkpoint = tools.checkpoint
             trial.vehicle_contract = tools.vehicle_contract
@@ -315,8 +321,11 @@ def recheck_seed(scheduler, recovery):
             measurement = module_check(trial, name, compare=False)
             destination = tools.directory / "module-candidates" / name / old["id"]
             destination.mkdir(parents=True)
-            shutil.copyfile(state_path, destination / "state.json")
+            relocated_state, _ = copy_assets(source, tools.directory, state, checkpoint=tools.checkpoint,
+                namespace="candidate-" + name + "-" + old["id"])
+            write_json(destination / "state.json", relocated_state)
             write_json(destination / "candidate.json", dict(old, measurement=measurement, surroundings=surroundings(trial, name),
+                snapshot_sha256=digest(destination / "state.json"),
                 recovered_from=dict(file=str(path), sha256=digest(path),
                     old_measurement_sha256=identity(old["measurement"])),
                 rechecked_execution_hash=scheduler.contract["execution_hash"]))
@@ -335,7 +344,7 @@ def recheck_seed(scheduler, recovery):
         else:
             scheduler.tasks[name].update(measurement=measurement,
                 reason="current_checker_rejected_previous_module")
-    if any(digest(source / name) != expected for name, expected in recovery["source_files"].items()):
+    if checkpoint_files(source) != recovery["source_files"]:
         raise ValueError("Source checkpoint changed during recovery")
     recovery["destination_input_hash"] = scheduler.input_hash
     recovery["destination_execution_hash"] = scheduler.contract["execution_hash"]

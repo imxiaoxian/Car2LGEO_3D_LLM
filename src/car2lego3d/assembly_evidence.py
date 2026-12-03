@@ -32,8 +32,10 @@ def module_report_current(directory, report):
     import json
     from .assembly_graph import Assembly
     from .assembly_requirements import identity
+    from .assembly_checkpoint import validate_assets
     try:
         state = json.loads((Path(directory) / "state.json").read_text(encoding="utf-8"))
+        validate_assets(directory, state)
         assembly = Assembly(state["text"], state["source_sha256"])
         assembly.revision, assembly.joints = state["revision"], state["joints"]
         return (report.get("graph_sha256") == identity(assembly.graph())
@@ -48,8 +50,10 @@ def module_tasks_current(directory, schedule):
     import json
     from .assembly_graph import Assembly
     from .assembly_requirements import identity
+    from .assembly_checkpoint import validate_assets
     try:
         state = json.loads((Path(directory) / "state.json").read_text(encoding="utf-8"))
+        validate_assets(directory, state)
         assembly = Assembly(state["text"], state["source_sha256"])
         assembly.revision, assembly.joints = state["revision"], state["joints"]
         graph_hash, bindings_hash = identity(assembly.graph()), identity(state.get("module_bindings", {}))

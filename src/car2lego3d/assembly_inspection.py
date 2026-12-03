@@ -1,4 +1,6 @@
 """Read native dimensions and retrieved module geometry before changing an assembly."""
+import json
+
 import numpy as np
 
 from .assembly_catalog import NativeCatalog
@@ -81,17 +83,164 @@ def _motion_pose_summary(poses, pointer):
                 pose_failures_omitted=max(0, len(failures)-12))
 
 
-def planning_evidence(observations, revision=None):
+EVIDENCE_CHARACTERS = 48000
+
+
+def _observation_pointer(step):
+    return "/" + str(step).replace("~", "~0").replace("/", "~1")
+
+
+def _bounded_evidence(evidence, observations, active_parts):
+    """Budget inline recall; all raw records remain in the observations resource."""
+    limits = dict(parts=12, modules=4, retrievals=3, part_searches=3,
+        expansions=4, module_plans=3, diagnostics=6, mount_searches=3, context_pages=6, generators=1)
+    latest = {}
+    for step, observation in observations.items():
+        if observation.get("ok"):
+            result, tool = observation.get("result", {}), observation.get("tool")
+            if tool == "query_part":
+                latest["parts", result["part"]] = step
+            elif tool == "query_module":
+                latest["modules", result["module_id"]] = step
+    memory = dict(schema="bounded-planning-evidence.v1", character_limit=EVIDENCE_CHARACTERS,
+        omitted={}, summarized={}, full_resource="observations", pointer="",
+        policy="Current assembly part types first, then recent queries; full results require context reads.")
+    output = {key: [] if isinstance(value, list) else {} for key, value in evidence.items()}
+    output["memory_window"] = memory
+    active_parts = set(active_parts)
+
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False))
+
+    # Reserve diagnostics and recent explicit reads before large query-port tables.
+    order = ("diagnostics", "context_pages", "generators", "parts", "modules",
+             "module_plans", "expansions", "mount_searches", "part_searches", "retrievals")
+    for group in order:
+        if group not in evidence:
+            continue
+        values = evidence[group]
+        entries = ([(None, values)] if group == "generators" else
+                   list(enumerate(values)) if isinstance(values, list) else list(values.items()))
+        ranked = list(reversed(entries))
+        if group == "parts":
+            ranked.sort(key=lambda item: item[0] not in active_parts)
+        kept = {}
+        for key, row in ranked:
+            if len(kept) >= limits[group]:
+                continue
+            step = row.get("step", latest.get((group, key), key))
+            pointer = row.get("pointer", _observation_pointer(step) + "/result")
+            resource = row.get("full_resource", row.get("resource", "observations")) if "pointer" in row else "observations"
+            maximum = 24000 if group in {"diagnostics", "parts"} else 10000
+            summarized = size(row) > maximum
+            if summarized:
+                row = {field: row[field] for field in ("step", "part", "module_id", "instance",
+                    "status", "revision", "current", "revision_matches", "evidence_current") if field in row}
+                row.update(full_resource=resource, pointer=pointer, summary_only=True,
+                           inline_details_omitted=True)
+            kept[key] = row
+
+            def install():
+                ordered = [kept[item] for item, _ in entries if item in kept]
+                if group == "generators":
+                    output[group] = ordered[0] if ordered else {}
+                elif isinstance(values, list):
+                    output[group] = ordered
+                else:
+                    output[group] = {item: kept[item] for item, _ in entries if item in kept}
+
+            install()
+            if size(output) > EVIDENCE_CHARACTERS - 1024:
+                # Retain an addressable status even when this row's details exhaust the pool.
+                kept[key] = dict(full_resource=resource, pointer=pointer, summary_only=True,
+                    inline_details_omitted=True, **{field: row[field] for field in
+                    ("step", "part", "module_id", "status", "revision", "current", "revision_matches") if field in row})
+                summarized = True
+                install()
+                if size(output) > EVIDENCE_CHARACTERS - 1024:
+                    del kept[key]
+                    install()
+                    continue
+            if summarized:
+                memory["summarized"][group] = memory["summarized"].get(group, 0) + 1
+        memory["omitted"][group] = len(entries) - len(kept)
+    if not any(memory["omitted"].values()) and not memory["summarized"]:
+        output.pop("memory_window")
+    return output
+
+
+def graph_summary(tools, graph):
+    """Expose assembly roots and recorded interfaces even beyond the leaf window."""
+    nodes = graph["instances"]
+    leaves = {node["id"]: int(node["kind"] == "part") for node in nodes}
+    joints = {node["id"]: int(node["id"] in graph["joints"]) for node in nodes}
+    for node in reversed(nodes):
+        parent = node["parent"]
+        if parent in leaves:
+            leaves[parent] += leaves[node["id"]]
+            joints[parent] += joints[node["id"]]
+    recorded = {}
+    for plan_id, record in tools.module_plans.items():
+        for name, module in record["modules"].items():
+            recorded[module["instance"]] = dict(plan_id=plan_id, name=name,
+                revision=record["revision"], interfaces=module.get("interfaces", {}))
+    modules = [(index, node) for index, node in enumerate(nodes) if node["kind"] == "module"]
+    ranked = sorted(modules, key=lambda item: (item[1]["parent"] != "root", item[0]))
+    roots = []
+    for index, node in ranked[:32]:
+        row = dict(instance=node["id"], parent=node["parent"], definition=node["part"],
+            world=node["world"], parts=leaves[node["id"]], joints=joints[node["id"]],
+            full_resource="graph", pointer="/instances/" + str(index))
+        if node["id"] in recorded:
+            record = recorded[node["id"]]
+            interfaces = record["interfaces"]
+            row["recorded_plan"] = dict(plan_id=record["plan_id"], module=record["name"],
+                revision=record["revision"], interfaces=dict(list(interfaces.items())[:8]),
+                interfaces_omitted=max(0, len(interfaces) - 8),
+                acceptance="Recorded installation only; recheck current geometry and native evidence.",
+                resource="module_plans", pointer="/" + record["plan_id"] + "/modules/" + record["name"])
+        roots.append(row)
+    bom = tools.assembly.bom()
+    return dict(bom=bom[:32], omitted_bom=max(0, len(bom) - 32),
+        instances=nodes[-100:], joints=graph["joints"], omitted_instances=max(0, len(nodes) - 100),
+        module_roots=roots, omitted_module_roots=max(0, len(modules) - 32), revision=graph["revision"],
+        full_resource="graph", pointer="/instances")
+
+
+def planning_evidence(observations, revision=None, *, active_parts=()):
     """Keep useful observations addressable across the stateless CLI decisions."""
     parts, modules, searches, part_searches, diagnostics = {}, {}, {}, {}, {}
     pages, mount_searches = {}, {}
+    generators, expansions, plans = {}, {}, {}
     for step, observation in observations.items():
         if not observation.get("ok"):
+            if observation.get("tool") in {"expand_module", "apply_module_plan"}:
+                diagnostics["expansion_failure"] = dict(step=step,
+                    revision=observation.get("revision_after"),
+                    revision_matches=revision == observation.get("revision_after") if revision is not None else None,
+                    diagnostic=observation.get("diagnostic", {}),
+                    error=str(observation.get("error", ""))[:256],
+                    full_resource="observations", pointer="/" + str(step), summary_only=True)
             continue
         tool, result = observation.get("tool"), observation.get("result", {})
-        if tool == "query_part":
+        if tool == "query_expanders":
+            generators = dict(step=step, ids=[row["id"] for row in result["expanders"]],
+                full_resource="observations", pointer="/" + str(step) + "/result")
+            if result.get("module_plans"):
+                generators["module_plans"] = result["module_plans"]
+        elif tool == "apply_module_plan":
+            plans[result["plan_id"]] = dict(step=step, **result,
+                revision_matches=revision == result["revision"],
+                evidence_current="recheck_current_graph_and_native_dependencies")
+        elif tool == "expand_module":
+            expansions[result["instance"]] = dict(step=step, **result,
+                revision_matches=revision == result["revision"],
+                evidence_current="recheck_manifest_and_native_dependencies")
+        elif tool == "query_part":
+            parts.pop(result["part"], None)
             parts[result["part"]] = dict(step=step, **result)
         elif tool == "query_module":
+            modules.pop(result["module_id"], None)
             modules[result["module_id"]] = dict(step=step, **result)
         elif tool == "retrieve":
             searches[step] = result
@@ -190,5 +339,12 @@ def planning_evidence(observations, revision=None):
                         "status", "search", "query_step", "added_step") if key in selection["parts"][name]}
                         for name in missing[:12] if name in selection.get("parts", {})})
             diagnostics["module_task"] = summary
-    return dict(parts=parts, modules=modules, retrievals=searches, part_searches=part_searches,
+    result = dict(parts=parts, modules=modules, retrievals=searches, part_searches=part_searches,
                 diagnostics=diagnostics, mount_searches=mount_searches, context_pages=list(pages.values()))
+    if generators:
+        result["generators"] = generators
+    if expansions:
+        result["expansions"] = expansions
+    if plans:
+        result["module_plans"] = plans
+    return _bounded_evidence(result, observations, active_parts)

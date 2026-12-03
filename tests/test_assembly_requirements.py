@@ -189,3 +189,10 @@ def test_exported_small_draft_cannot_finish_a_vehicle(tmp_path, monkeypatch):
     assert state["module_progress"]["complete"] == 0
     assert state["module_progress"]["required"] == len(vehicle_contract(dict(model="Countach"), "scene")["modules"])
     assert state["status"] == "draft"
+
+
+def test_binding_missing_contract_is_an_explicit_validation_error():
+    import pytest
+    from car2lego3d.assembly_requirements import validate_binding
+    with pytest.raises(ValueError, match="contract is missing"):
+        validate_binding({}, None, "cabin", [], {})

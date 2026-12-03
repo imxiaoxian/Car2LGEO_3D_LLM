@@ -16,17 +16,35 @@ from car2lego3d.common import digest, write_json
 
 
 def recovered_errors(trace):
-    """Keep failed decisions visible while identifying a later successful retry."""
+    """Distinguish an exact retry from restored planner transport availability."""
+    def arguments(row):
+        decision = row["decision"]
+        try:
+            value = json.loads(decision.get("arguments_json", "{}"))
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        value = dict(value)
+        value.pop("revision", None)
+        return value
+
     recoveries = []
     for index, row in enumerate(trace):
         if row["observation"].get("ok"):
             continue
+        transport = (row["decision"].get("tool") == "planner_error"
+                     and row["observation"].get("failure_kind") == "planner_unavailable")
         recovery = next((later for later in trace[index + 1:]
-            if later["decision"].get("tool") == row["decision"].get("tool")
-            and later["observation"].get("ok")), None)
+            if later["observation"].get("ok") and (
+                later["decision"].get("tool") != "planner_error" if transport else
+                later["decision"].get("tool") == row["decision"].get("tool")
+                and arguments(row) is not None and arguments(later) == arguments(row))), None)
         if recovery:
             recoveries.append(dict(failed_step=row["step"], recovered_step=recovery["step"],
                 tool=row["decision"]["tool"]))
+            if transport:
+                recoveries[-1]["scope"] = "planner_transport_available_again"
     return recoveries
 
 

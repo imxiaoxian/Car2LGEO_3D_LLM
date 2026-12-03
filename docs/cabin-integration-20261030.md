@@ -186,6 +186,159 @@ hashes and LDraw/BOM totals passed. Logs are
 `runs/motion-feedback-frontend-20261030.log`. Applying the new summary
 to the preserved initial motion report also identified the actual
 tie-bar/floor collision pairs. The earlier 1,349-test full local suite
-predates this feedback change. The new execution fingerprint has not
-been used for a new live cabin run; historical traces retain their
-original contracts and acceptance labels.
+predates this feedback change. The independent v2 run below uses the new
+execution fingerprint; historical traces retain their original contracts
+and acceptance labels.
+
+## Independent v24 trial
+
+`cabin-integration-live-v2` started from the original passed chassis with
+the v24 feedback, a 3,600-second cumulative budget and 120 decisions.
+Its execution hash is
+`f7917c619a4f758942fadd913253e0e8737ba38e2dc46a3fe1f9d32723cce8ae`
+and input hash is
+`bcd7217f170cf98e104052113b73e64c7622cfe748f7d59156fb6c983d9984f5`.
+This is an independent trial, not a continuation of v1.
+
+The local planner process exited with code 1073807364 at decision 30,
+without returning a decision. The probe terminated after 1,372.718 wall
+seconds with `stop_reason=planner_unavailable` and
+`planner_cabin_integration_pass=false`. The agent checkpoint contains
+31 records, including that transport failure, and 1,371.593 elapsed agent
+seconds. Execution, probe and protected source hashes are unchanged.
+
+The final revision 21 has 26 native parts, six of them cabin additions.
+Description search and successful query precede the first placement of
+every remaining new part type. The final module measurement has zero
+collisions, zero unknown geometry and zero invalid transforms, but four
+connected components. The separate static report is stale; no ordinary
+motion, linkage, preview, planner pixel feedback or IO roundtrip was
+completed. These measurements do not establish installed cabin acceptance.
+
+The wheel-description gate also rejects `3829c01.dat`, whose actual native
+header is `Car Steering Stand and Wheel (Complete)`. Its native shortcut
+references the stand `3829a.dat` and wheel `3828.dat`; the current adjacent
+`steering wheel` text predicate does not recognize that compound wording.
+This is a known diagnostic false negative, not evidence that the original
+trial passed. No in-flight predicate or source changes were made.
+
+| Preserved independent trial evidence | SHA256 |
+| --- | --- |
+| `report.json` | `dfad1ffb6fff63e7ba6882bf6590b8fc70d976bbb9f3402d9b4b1344822c04cd` |
+| `assembly/agent-decisions.jsonl` | `69f1a6aeccfda8a7661f7aa0ae7d3c5926963b08e65618d4935d0681267c2559` |
+| `assembly/state.json` | `9f0091df8f841b72d2c2d16dc2e7510bb0ab3f550749e6afac0ed39f34b93731` |
+| `assembly/checks.json` | `d05c4eec1981841df75960a20c8d57520c2dcc368505b6e1545098755f7ebf02` |
+
+The exact implementation commit `bca34bafedc93eb91380751109e93e95861ce18f`
+passed both [PR CI](https://github.com/imxiaoxian/Car2LGEO_3D_LLM/actions/runs/41040660762)
+and [branch CI](https://github.com/imxiaoxian/Car2LGEO_3D_LLM/actions/runs/41040652291).
+Python, historical example verification and frontend jobs passed. Those
+software results do not change this live trial's failure label.
+
+## V2 transport recovery within the same budget
+
+`cabin-integration-live-v2-resume-v1` copied and verified every original
+file before continuing at decision 31. The original mission, input hash,
+execution/probe hashes and 3,600-second cumulative budget were retained.
+No offline graph repair was imported. The continuation stopped at
+`time_budget_exhausted` after **2,232.343 additional wall seconds**, with
+**3,600.265 cumulative agent seconds**, 57 records and revision 28.
+`planner_cabin_integration_pass=false` remains the measured result.
+
+The planner repaired failed stud/tube selections using the returned port
+diagnostics and used native mount search to remove platform collisions.
+It replaced the complete wheel shortcut with description-selected and
+queried `30663.dat`. At the final revision, 28 native parts include eight
+cabin additions. Every remaining new type has prior selection evidence;
+bounded role placement and the single-candidate module measurement pass.
+The current static native gates pass with one connected component, zero
+collisions, zero unknown geometry and zero invalid transforms. Both seats
+straddle the centreline; the dashboard spans 80 LDU and the wheel is ahead
+of the seats. These are bounded digital measurements, not role semantics
+or appearance acceptance.
+
+No ordinary or linkage motion, preview, planner pixel feedback, IO
+roundtrip or explicit finish was completed. The original source file
+hashes and complete decision prefix are unchanged, as are execution,
+probe and input sources. The report retains one unresolved planner error
+at original step 30: its generic same-tool recovery counter does not
+classify a later valid planner decision as transport recovery. Decisions
+31 through 56 demonstrate availability resumed, without certifying any
+missing mechanical checks or changing the failed result.
+
+| Preserved v2 continuation evidence | SHA256 |
+| --- | --- |
+| `report.json` | `d80ed32c9e13eb17be2c41c061915fcd32269aaa7e625e603bfce83b098263c8` |
+| `assembly/agent-decisions.jsonl` | `704230ec21e54cda1a4234061217b6d7f2340f1ad769034c21e02951c3957e07` |
+| `assembly/state.json` | `a259ad01c06bf7c3c2d9bfcfb3d0996bc06094c3bde1b43df533436ecb064208` |
+| `assembly/checks.json` | `474823c0e34780e0a2cf51757890525a968e0ffd9108287196a9d96519c48bec` |
+
+## Native wheel classification correction
+
+After all live v2 execution terminated, the cabin diagnostic was corrected
+to recognize complete native shortcuts only when a referenced native
+component is an actual steering wheel. The returned geometry evidence
+includes its native part/description chain. Stand, holder, bearing and hub
+parts alone are rejected; complete labels without shortcut metadata or
+without a wheel child cannot supply that evidence. Cyclic shortcut
+references terminate without acceptance. This remains a limited native
+role filter; independent semantic review and mechanical wheel linkage
+stay unverified. Historical trial reports are not regenerated.
+
+The agent/context/cabin regression passed **84 tests** in 12.36 seconds,
+including real installed `3829c01.dat` and `30640c01.dat` shortcuts and
+negative stand, holder, bearing and hub cases. The frontend production
+build passed in a separate output directory; generated TypeScript config
+files were restored byte-for-byte. The 106 historical file hashes and
+LDraw/BOM totals also passed. Frontend log:
+`runs/cabin-wheel-frontend-20261030.log`.
+
+## Offline postcheck (preserved failure)
+
+`cabin-integration-live-v2-postcheck-v2` checked an independent copy of the
+final continuation geometry, without a live planner or geometry repair.
+It completed in 133.594 seconds; source hashes and geometry were unchanged,
+and IO roundtrip passed. Static native checks, nine linked steering poses
+and 324 independent rolling combinations passed. Ordinary motion failed:
+the tie bar contacts the cabin cross support at -60, -56.25, -52.5 and
+-48.75 degrees. The evidence issue is `native_ordinary_motion_not_passed`.
+The failed joint is `root/f39d09e97c1d675d/64d5f7d50e1f1600` and the
+support is `root/598c071f952715f4/182dd1c240dc6f97`.
+
+The six-view sheet shows actual native seats, fascia and steering wheel,
+but does not establish whole-car appearance. The live planner result stays
+false. Postcheck v1 also remains preserved: it stopped on a missing
+`vehicle_contract` initialization error, corrected only in the v2 runner.
+
+Deterministic expansion now supports panels, one fixed wheel/rim/axle-pin
+pairing, compact chassis/cabin and left/right scissor doors. Individual
+recipe native installation, joint derivation, IO and restart regressions
+passed in the first consolidated suite. The four-module candidate now passes
+its native installation test after correcting the measured cabin envelope.
+Live module-plan lifecycle evidence is still missing.
+The current repair inventory is `current-issues-20261030.md`.
+
+## Independent support repair (2026-11-02)
+
+The separate source-bound revision 29 replaces the 1x6 support with a 1x3
+support at X=120, moving its front edge from X=50 to X=90 LDU and preserving
+the recorded platform/base studs. Its prepared checkpoint is
+`runs/car-modules-20261031/cabin-support-repair-v2`.
+
+`scripts/verify_cabin_support.py` copied its bound assets into
+`runs/consolidated-20261102/cabin-support`, preserving source files and
+geometry. Current native static and ordinary geometric motion passed,
+including every joint's nine positions and the combined states. All nine
+linked steering poses and 324 rolling combinations passed. Preview and IO
+graph roundtrip passed; total verification took 245.20 seconds. Report:
+`runs/consolidated-20261102/cabin-support/report.json`.
+
+The full vehicle motion report remains failed because historical chassis
+wheel-role bindings are absent. This does not negate the measured local
+geometry checks, and it does not establish vehicle completion. The six
+actual views were inspected; tyre tint remains blue-looking. Native black
+code 0 resolves to #05131D locally; a rendering defect is not established.
+No live planner ran and no planner pixel feedback or explicit finish was
+performed. The stopped planner and both original postchecks retain their
+original failure labels. Appearance, Studio, retention/load and physical
+assembly remain unverified.

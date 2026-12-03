@@ -21,6 +21,12 @@ from .job_runtime import AssemblyControlError
 
 from .assembly_protocol import SCHEMAS, VERSION as PROTOCOL
 TOOLS = {
+    "apply_module_plan": "Execute a bounded module DAG in one atomic revision. args: revision,plan,strict=true. "
+        "Plan schema and native interface contract: guide:/module_plan. Sources are deterministic expanders, "
+        "existing subtree clones or allowed corpus modules. One rigid frame and measured size envelopes; "
+        "never enumerate leaf poses. Native static checks do not certify motion, roles, appearance or physical assembly.",
+    "query_expanders": "List implemented deterministic module generators and exact parameter schemas. No unsupported module kind is silently substituted.",
+    "expand_module": "Generate a complete native module in one atomic revision from an expander ID and parameters; no per-part coordinates in the planner response. args: revision,expander,parameters,matrix optional module placement,parent=root,strict=true. Internal native checks always required; strict=false only permits unfinished installation. Mount, bind, check full motion, preview and export separately.",
     "remember": "Persist a concise work note across decisions. args: text (<=128 characters). Use resource pointers for exact large data.",
     "context": "Read complete context incrementally. args: resource, pointer (JSON pointer), offset=0, limit=400. Pages report continuation; nothing is silently truncated.",
     "inspect": "Read paged instance graph, revision, joints and BOM. args: offset=0, limit=50.",
@@ -120,22 +126,40 @@ class AssemblyTools:
         self.lock = RLock()
         self.checkpoint = None
         self.archive = None
-        self.context_resources = {}
+        self.context_resources = {"module_plans": lambda: self.module_plans,
+                                 "module_expansions": lambda: self.expansion_records}
         self.reference_images = {}
         self.vehicle_contract, self.module_bindings = None, {}
         self.source_archive = None
+        self.expansion_records = {}
+        self.module_plans = {}
         self.assembly = Assembly("0 FILE main.ldr\n0 Car2LEGO independent assembly\n0 NOFILE\n")
         checkpoint = self.directory / "state.json"
         if checkpoint.exists():
             state = json.loads(checkpoint.read_text(encoding="utf-8"))
-            self.assembly = Assembly(state["text"], state["source_sha256"])
-            self.assembly.revision, self.assembly.joints = state["revision"], state["joints"]
-            self.module_bindings = state.get("module_bindings", {})
-            if state.get("source_archive"):
-                self.source_archive = self.directory / state["source_archive"]
-                self.archive = IOArchive(self.source_archive)
-            packages = [self.directory / p for p in state.get("packages", [])]
-            self.catalog = NativeCatalog(catalog_root, packages)
+            self.restore_state(state)
+
+    def restore_state(self, state):
+        from .assembly_checkpoint import legacy_empty_import, local_path, validate_assets
+        validate_assets(self.directory, state)
+        assembly = Assembly(state["text"], state["source_sha256"])
+        assembly.revision, assembly.joints = state["revision"], deepcopy(state["joints"])
+        source = local_path(self.directory, state["source_archive"], "sources") if state.get("source_archive") else None
+        archive = IOArchive(source) if source else None
+        # Validation permits only archive-proven empty legacy import directories to be absent.
+        packages = []
+        for relative in state.get("packages", []):
+            path = local_path(self.directory, relative, "packages")
+            if path.is_dir():
+                packages.append(path)
+            elif not legacy_empty_import(self.directory, state, relative):
+                raise ValueError("Checkpoint package directory is missing")
+        self.assembly, self.archive, self.source_archive = assembly, archive, source
+        self.module_bindings = deepcopy(state.get("module_bindings", {}))
+        self.expansion_records = deepcopy(state.get("module_expansions", {}))
+        self.module_plans = deepcopy(state.get("module_plans", {}))
+        self.catalog = NativeCatalog(self.catalog_root, packages)
+        self.validate_expansions()
         self._embedded_geometry()
 
     def _embedded_geometry(self):
@@ -164,16 +188,55 @@ class AssemblyTools:
         return result
 
     def save(self):
-        write_json(self.directory / "state.json", dict(text=self.assembly.text(), revision=self.assembly.revision,
-            module_bindings=self.module_bindings,
-            joints=self.assembly.joints, source_sha256=self.assembly.source_hash,
-            packages=[str(p.relative_to(self.directory)) for p in self.catalog.packages],
-            source_archive=str(self.source_archive.relative_to(self.directory)) if self.source_archive else None))
+        created = []
+        try:
+            for key, record in self.expansion_records.items():
+                path = (self.directory / record["file"]).resolve()
+                if not path.is_relative_to(self.directory / "module-expansions") or path.name != key + ".json":
+                    raise ValueError("Invalid module expansion manifest path")
+                if path.is_file() and json.loads(path.read_text(encoding="utf-8")) != record["manifest"]:
+                    raise ValueError("Module expansion manifest changed")
+                if not path.is_file():
+                    write_json(path, record["manifest"])
+                    created.append(path)
+            from .assembly_checkpoint import asset_snapshot
+            state = dict(text=self.assembly.text(), revision=self.assembly.revision,
+                module_bindings=self.module_bindings,
+                module_expansions=self.expansion_records,
+                module_plans=self.module_plans,
+                joints=self.assembly.joints, source_sha256=self.assembly.source_hash,
+                packages=[str(p.relative_to(self.directory)) for p in self.catalog.packages],
+                source_archive=str(self.source_archive.relative_to(self.directory)) if self.source_archive else None)
+            state["checkpoint_assets"] = asset_snapshot(self.directory, state)
+            write_json(self.directory / "state.json", state)
+        except Exception:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
+
+    def validate_expansions(self):
+        from .assembly_evidence import files_current
+        from .assembly_requirements import identity
+        from .assembly_expansion import portable_evidence
+        for key, record in self.expansion_records.items():
+            path = (self.directory / record["file"]).resolve()
+            manifest = record["manifest"]
+            if (not path.is_relative_to(self.directory / "module-expansions")
+                    or path.name != key + ".json"
+                    or not path.is_file()
+                    or json.loads(path.read_text(encoding="utf-8")) != record["manifest"]
+                    or not files_current(record.get("recovery_evidence", {}).get("files", manifest.get("evidence_files")))
+                    or sha256(manifest["generated_text"].encode("utf-8")).hexdigest() != manifest["generated_text_sha256"]
+                    or identity(dict(expander=manifest["expander"], parameters=manifest["parameters"],
+                        evidence=manifest.get("identity_evidence", portable_evidence(manifest["evidence_files"], self.catalog)))) != key):
+                raise ValueError("Module expansion provenance is missing, changed or stale")
 
     def import_file(self, path):
         from .assembly_corpus import embedded_packages
         path = Path(path)
         self.module_bindings = {}
+        self.expansion_records = {}
+        self.module_plans = {}
         if path.suffix.lower() == ".io":
             source = self.directory / "sources" / (sha256(path.read_bytes()).hexdigest() + ".io")
             source.parent.mkdir(parents=True, exist_ok=True)
@@ -199,7 +262,10 @@ class AssemblyTools:
             before = self.assembly.revision
             checkpoint = deepcopy(self.assembly)
             bindings = deepcopy(self.module_bindings)
+            expansions = deepcopy(self.expansion_records)
+            plans = deepcopy(self.module_plans)
             catalog = self.catalog
+            archive, source_archive = self.archive, self.source_archive
             control_error = None
             diagnostic = None
             try:
@@ -226,11 +292,17 @@ class AssemblyTools:
             except Exception as error:
                 self.assembly, self.catalog = checkpoint, catalog
                 self.module_bindings = bindings
+                self.expansion_records = expansions
+                self.module_plans = plans
+                self.archive, self.source_archive = archive, source_archive
                 record = dict(protocol=PROTOCOL, tool=name, arguments=arguments, revision_before=before,
                     revision_after=self.assembly.revision, ok=False, error=f"{type(error).__name__}: {error}")
                 if diagnostic is not None:
                     record["diagnostic"] = diagnostic
                 if isinstance(error, ConnectorCompatibilityError):
+                    record["diagnostic"] = error.diagnostic
+                from .assembly_expansion import ModuleExpansionError
+                if isinstance(error, ModuleExpansionError):
                     record["diagnostic"] = error.diagnostic
                 if isinstance(error, AssemblyControlError):
                     control_error = error
@@ -254,6 +326,16 @@ class AssemblyTools:
             if pointer and pointer != embedded:
                 raise ValueError("Conflicting context pointers")
             pointer = embedded
+        if resource.startswith("expansion-diagnostic:") and resource not in self.context_resources:
+            from .assembly_requirements import identity
+            key = resource.removeprefix("expansion-diagnostic:")
+            if not re.fullmatch("[a-f0-9]{64}", key):
+                raise ValueError("Invalid expansion diagnostic identity")
+            path = self.directory / "module-expansion-failures" / (key + ".json")
+            full = json.loads(path.read_text(encoding="utf-8"))
+            if identity(full) != key:
+                raise ValueError("Expansion failure diagnostic changed")
+            self.context_resources[resource] = full
         value = self.context_resources[resource]
         if callable(value):
             value = value()
@@ -291,6 +373,18 @@ class AssemblyTools:
     def tool_query_module(self, module_id):
         from .assembly_inspection import inspect_module
         return inspect_module(self, module_id)
+
+    def tool_query_expanders(self):
+        from .assembly_expansion import expanders
+        return expanders()
+
+    def tool_apply_module_plan(self, **arguments):
+        from .assembly_module_plan import apply
+        return apply(self, **arguments)
+
+    def tool_expand_module(self, **arguments):
+        from .assembly_expansion import expand
+        return expand(self, **arguments)
 
     def tool_search_parts(self, query, limit=20):
         return self.catalog.search(query, limit)
@@ -587,6 +681,7 @@ class AssemblyTools:
         return report
 
     def verification_inputs(self):
+        from .assembly_checkpoint import asset_snapshot
         from .assembly_evidence import snapshot_files
         from .assembly_requirements import identity
         graph = self.assembly.graph()
@@ -601,6 +696,10 @@ class AssemblyTools:
             self.catalog.root.parent / "data/StudioColorDefinition.txt"))
         paths.update((self.directory / "bricklayer-input.ldr", self.directory / "bricklayer-audit.json",
             Path(__file__).with_name("bricklayer_audit.py")))
+        asset_state = dict(packages=[str(path.relative_to(self.directory)) for path in self.catalog.packages],
+            source_archive=str(self.source_archive.relative_to(self.directory)) if self.source_archive else None,
+            module_expansions=self.expansion_records)
+        paths.update(self.directory / item["file"] for item in asset_snapshot(self.directory, asset_state))
         return dict(graph_sha256=identity(graph), evidence_files=snapshot_files(paths))
 
     def tool_bind_module(self, revision, module, roots, roles):

@@ -30,6 +30,7 @@ def preview(glb, directory, *, blender=None, timeout=600):
     glb, directory = Path(glb).resolve(), Path(directory).resolve()
     binary = blender_binary(blender)
     script = ROOT / "scripts/render_assembly_preview.py"
+    consumed = snapshot_files([glb, script, Path(__file__), binary])
     inputs = dict(glb_sha256=digest(glb), renderer_sha256=digest(script),
         host_sha256=digest(Path(__file__)), blender_sha256=digest(binary))
     output = directory / identity(inputs)
@@ -63,25 +64,30 @@ def preview(glb, directory, *, blender=None, timeout=600):
     record.update(inputs=inputs, directory=str(output), appearance="unverified", physical="unverified",
         evidence_files=snapshot_files([output / "contact-sheet.png", output / "views.json", script,
             Path(__file__), binary, *[output / row["file"] for row in record["images"]]]))
-    if digest(glb) != inputs["glb_sha256"]:
-        raise ValueError("Assembly GLB changed while rendering preview")
+    if not files_current(consumed):
+        raise ValueError("Preview inputs changed while rendering")
     write_json(manifest, record)
     return record
 
 
 def render(glb, output, *, blender=None, timeout=1800):
+    from .assembly_evidence import files_current, snapshot_files
     glb, output = Path(glb).resolve(), Path(output).resolve()
     binary = blender_binary(blender)
     if not glb.is_file():
         raise ValueError("Assembly GLB or configured Blender binary is missing")
     script = ROOT / "scripts/render_assembly_delivery.py"
-    inputs = dict(glb_sha256=digest(glb), renderer_sha256=digest(script), blender=str(binary))
+    consumed = snapshot_files([glb, script, Path(__file__), binary])
+    inputs = dict(glb_sha256=digest(glb), renderer_sha256=digest(script), blender=str(binary),
+        blender_sha256=digest(binary), host_sha256=digest(Path(__file__)))
     manifest = output / "presentation.json"
     if manifest.is_file():
         record = json.loads(manifest.read_text(encoding="utf-8"))
         if record.get("inputs") == inputs and all(
                 (output / item["file"]).is_file() and digest(output / item["file"]) == item["sha256"]
-                for item in record.get("images", [])) and len(record.get("images", [])) == 14:
+                for item in record.get("images", [])) and len(record.get("images", [])) == 14 \
+                and (output / "assembly.blend").is_file() \
+                and digest(output / "assembly.blend") == record.get("blend_sha256"):
             return record
         raise ValueError("Presentation output already contains different or incomplete evidence; use a new directory")
     output.mkdir(parents=True, exist_ok=True)
@@ -95,6 +101,8 @@ def render(glb, output, *, blender=None, timeout=1800):
     record["blend_sha256"] = digest(output / "assembly.blend")
     for item in record["images"]:
         item["sha256"] = digest(output / item["file"])
+    if not files_current(consumed):
+        raise ValueError("Presentation inputs changed while rendering")
     write_json(manifest, record)
     return record
 

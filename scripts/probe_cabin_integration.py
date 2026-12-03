@@ -18,6 +18,7 @@ from car2lego3d.assembly_requirements import descendants, vehicle_contract
 from car2lego3d.assembly_schedule import module_check
 from car2lego3d.assembly_tools import AssemblyTools
 from car2lego3d.common import digest, write_json
+from car2lego3d.ldraw_document import Document
 from scripts.probe_autonomous_wheel import records, selection_evidence
 from scripts.probe_connector_module import recovered_errors
 from scripts.probe_countach_door import native_check_passed, native_motion_passed
@@ -59,9 +60,35 @@ def linkage_issues(graph, report, profile):
     return issues, poses
 
 
+def steering_wheel_components(library, part, stack=()):
+    """Recognize a wheel or a complete native shortcut containing a real wheel."""
+    if part in stack:
+        return []
+    text = library.resolve(part).read_text(encoding="utf-8-sig", errors="strict")
+    lines = text.splitlines()
+    description = lines[0].removeprefix("0 ").strip() if lines else ""
+    record = dict(part=part, description=description)
+    if (re.match(r"^[~_/ ]*(?:(?:Car|Technic|Tractor Chassis) )?Steering Wheel\b", description, re.I)
+            and not re.search(r"\b(stand|holder|bearing|hub)\b", description, re.I)):
+        return [record]
+    shortcut = any(line.split()[:3] in (["0", "!LDRAW_ORG", "Shortcut"],
+        ["0", "!LDRAW_ORG", "Unofficial_Shortcut"]) for line in lines)
+    if not (shortcut and re.search(r"\bsteering\b", description, re.I)
+            and re.search(r"\bwheel\b", description, re.I)
+            and re.search(r"\bcomplete\b", description, re.I)):
+        return []
+    for line in lines:
+        if line.split()[:1] == ["1"]:
+            child = Document.parse_line(line, geometry=True).name
+            evidence = steering_wheel_components(library, child, (*stack, part))
+            if evidence:
+                return [record, *evidence]
+    return []
+
+
 def cabin_geometry(tools, graph, parts, roles, envelope):
     """Check limited native role and placement evidence, not vehicle appearance."""
-    issues, surfaces, descriptions = [], {}, {}
+    issues, surfaces, descriptions, wheel_evidence = [], {}, {}, {}
     for key in {part for values in roles.values() for part in values}:
         if key not in parts:
             issues.append("cabin_roles_require_new_native_parts")
@@ -84,13 +111,16 @@ def cabin_geometry(tools, graph, parts, roles, envelope):
         if not re.search(r"\bseat\b", descriptions.get(key, ""), re.I):
             issues.append("seat_role_requires_native_seat:" + key)
     for key in wheels:
-        if not re.search(r"\bsteering wheel\b", descriptions.get(key, ""), re.I):
+        if key in parts:
+            wheel_evidence[key] = steering_wheel_components(tools.catalog.library, parts[key]["part"])
+        if not wheel_evidence.get(key):
             issues.append("steering_wheel_requires_native_steering_wheel:" + key)
     for key in dash:
         if not re.search(r"\b(slope|tile|panel)\b", descriptions.get(key, ""), re.I):
             issues.append("dashboard_requires_native_fascia_surface:" + key)
     if issues or any(key not in surfaces for key in seats + dash + wheels):
-        return issues, dict(native_descriptions=descriptions, surfaces=surfaces)
+        return issues, dict(native_descriptions=descriptions, surfaces=surfaces,
+                            steering_wheel_components=wheel_evidence)
     centres = np.asarray([surfaces[key]["center"] for key in seats])
     if not (centres[:, 2].min() < envelope["center_z"] < centres[:, 2].max()):
         issues.append("two_seats_must_straddle_chassis_centerline")
@@ -110,7 +140,8 @@ def cabin_geometry(tools, graph, parts, roles, envelope):
     if width < 40:
         issues.append("dashboard_requires_forty_ldu_transverse_surface")
     return issues, dict(native_descriptions=descriptions, surfaces=surfaces,
-                        dashboard_width_ldu=width, envelope=envelope)
+                        dashboard_width_ldu=width, envelope=envelope,
+                        steering_wheel_components=wheel_evidence)
 
 
 def evidence(tools, seed, profile, envelope, *, selection_start=0):

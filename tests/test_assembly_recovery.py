@@ -75,6 +75,28 @@ def test_executor_change_forks_cached_inputs_without_altering_source(tmp_path, m
     assert digest(original["output"] / "launch.json") == before
 
 
+def test_pending_recovery_binds_custom_asset_bytes_as_well_as_state(tmp_path, monkeypatch):
+    from car2lego3d import assembly_agent
+    from car2lego3d.assembly_checkpoint import asset_snapshot
+    from car2lego3d.assembly_recovery import resume_arguments
+    directory, artifacts, original, _ = launch_fixture(tmp_path, checkpoint=True)
+    output = original["output"]
+    part = output / "packages/custom/parts/fixture.dat"
+    part.parent.mkdir(parents=True)
+    part.write_text("immutable asset")
+    state = read_json(output / "state.json")
+    state["packages"] = ["packages/custom"]
+    state["checkpoint_assets"] = asset_snapshot(output, state)
+    write_json(output / "state.json", state)
+    monkeypatch.setattr(assembly_agent, "execution_hash", lambda: "changed-executor")
+    first = resume_arguments(directory, artifacts)
+    pending = read_json(first["output"] / "pending-recovery.json")
+    assert "packages/custom/parts/fixture.dat" in pending["source_files"]
+    part.write_text("changed asset")
+    with pytest.raises(ValueError, match="recovery checkpoint changed"):
+        resume_arguments(directory, first["publish_artifacts"])
+
+
 def test_executor_change_copies_bound_shape_evidence(tmp_path, monkeypatch):
     from car2lego3d import assembly_agent
     from car2lego3d.assembly_recovery import record_launch, resume_arguments
@@ -227,6 +249,169 @@ def test_new_revision_preserves_source_and_never_inherits_acceptance(tmp_path):
     assert record["source_execution_hash"] == "old-executor"
     with pytest.raises(ValueError, match="already has state"):
         seed_checkpoint(target, source.directory, mission, "codex", "snapshot", request)
+
+
+def packaged_source(tmp_path):
+    from zipfile import ZipFile
+    from car2lego3d.assembly_catalog import NativeCatalog
+    from car2lego3d.assembly_graph import IOArchive
+    source, request, mission = setup_source(tmp_path)
+    package = source.directory / "packages/custom"
+    part = package / "parts/fixture.dat"
+    part.parent.mkdir(parents=True)
+    part.write_text("0 Bound custom geometry\n3 16 0 0 0 20 0 0 0 20 0\n")
+    source.catalog = NativeCatalog(source.catalog_root, [package])
+    archive = source.directory / "sources/original.io"
+    archive.parent.mkdir(parents=True)
+    with ZipFile(archive, "w") as stream:
+        stream.writestr("model.ldr", source.assembly.text())
+        stream.writestr("unknown-user-member.bin", b"preserved original bytes")
+    source.source_archive, source.archive = archive, IOArchive(archive)
+    source.save()
+    return source, request, mission, part, archive
+
+
+def test_recovery_copies_bound_packages_and_original_archive_without_acceptance(tmp_path):
+    source, request, mission, part, archive = packaged_source(tmp_path)
+    before = {path.relative_to(source.directory).as_posix(): digest(path)
+              for path in source.directory.rglob("*") if path.is_file()}
+    target = AssemblyTools(tmp_path / "new", source.catalog_root)
+    result = seed_checkpoint(target, source.directory, mission, "codex", "snapshot", request)
+    assert result["asset_transfer"]["source_assets_bound"]
+    assert result["acceptance"] == "unverified" and not result["carried_modules"]
+    assert digest(target.source_archive) == digest(archive)
+    assert digest(target.directory / part.relative_to(source.directory)) == digest(part)
+    assert target.assembly.graph() == source.assembly.graph()
+    resumed = AssemblyTools(target.directory, target.catalog_root)
+    assert digest(resumed.source_archive) == digest(archive)
+    assert resumed.dependencies() == source.dependencies()
+    assert {path.relative_to(source.directory).as_posix(): digest(path)
+            for path in source.directory.rglob("*") if path.is_file()} == before
+
+
+def test_candidate_recovery_isolates_assets_from_current_checkpoint(tmp_path, monkeypatch):
+    from car2lego3d import assembly_schedule
+    from car2lego3d.assembly_catalog import NativeCatalog
+    from car2lego3d.assembly_candidates import capture
+    source, request, mission, _, _ = packaged_source(tmp_path)
+    original_packages = source.catalog.packages[:]
+    candidate_package = source.directory / "packages/candidate-only"
+    part = candidate_package / "parts/candidate.dat"
+    part.parent.mkdir(parents=True)
+    part.write_text("0 Candidate-only native resource\n3 16 0 0 0 20 0 0 0 20 0\n")
+    source.catalog = NativeCatalog(source.catalog_root, [*original_packages, candidate_package])
+    source.vehicle_contract = mission["vehicle_contract"]
+    nodes = source.assembly.graph()["instances"]
+    source.module_bindings["chassis"] = dict(roots=[nodes[0]["id"]], roles=dict(structure=[nodes[1]["id"]]))
+    monkeypatch.setattr(assembly_schedule, "module_check", lambda *args, **kwargs:
+        dict(status="pass", signature="source-signature", native_evidence=[]))
+    candidate = capture(source, source.assembly.revision, "chassis", "has its own package")
+    source.catalog = NativeCatalog(source.catalog_root, original_packages)
+    source.save()
+    schedule = read_json(source.directory / "module-tasks.json")
+    schedule["tasks"] = dict(chassis=dict(status="running", attempts=[]))
+    write_json(source.directory / "module-tasks.json", schedule)
+    target = AssemblyTools(tmp_path / "new", source.catalog_root)
+    recovery = seed_checkpoint(target, source.directory, mission, "codex", "snapshot", request)
+    scheduler = ModuleScheduler(target, type("Backend", (), {"name": "codex"})(), mission, {})
+    recheck_seed(scheduler, recovery)
+    resumed = AssemblyTools(target.directory, target.catalog_root)
+    assert resumed.dependencies() == source.dependencies()
+    snapshot = target.directory / "module-candidates/chassis" / candidate["id"] / "state.json"
+    restored = read_json(snapshot)
+    assert all("candidate-chassis-" in path for path in restored["packages"])
+    target.restore_state(restored)
+    assert "parts/candidate.dat" in target.dependencies()
+    assert all(package.is_relative_to(target.directory) for package in target.catalog.packages)
+
+
+def test_candidate_with_changed_package_cannot_count_as_current(tmp_path, monkeypatch):
+    from car2lego3d import assembly_schedule
+    from car2lego3d.assembly_candidates import capture, records
+    source, _, mission, part, _ = packaged_source(tmp_path)
+    source.vehicle_contract = mission["vehicle_contract"]
+    nodes = source.assembly.graph()["instances"]
+    source.module_bindings["chassis"] = dict(roots=[nodes[0]["id"]], roles=dict(structure=[nodes[1]["id"]]))
+    monkeypatch.setattr(assembly_schedule, "module_check", lambda *args, **kwargs:
+        dict(status="pass", signature="source-signature", native_evidence=[]))
+    capture(source, source.assembly.revision, "chassis", "bound package")
+    assert records(source, "chassis")[0]["current"]
+    part.write_text("modified candidate asset")
+    assert not records(source, "chassis")[0]["current"]
+
+
+def test_asset_transfer_detects_source_mutation_before_state_commit(tmp_path):
+    from car2lego3d.assembly_checkpoint import copy_assets
+    source, _, _, part, _ = packaged_source(tmp_path)
+    state = read_json(source.directory / "state.json")
+    destination = tmp_path / "relocated"
+
+    def mutate():
+        part.write_text("changed while copying")
+
+    with pytest.raises(ValueError, match="Source checkpoint asset changed"):
+        copy_assets(source.directory, destination, state, checkpoint=mutate)
+    assert not (destination / "state.json").exists()
+
+
+@pytest.mark.parametrize("change", ["package", "archive", "extra_file", "escape"])
+def test_recovery_refuses_changed_or_escaping_checkpoint_assets(tmp_path, change):
+    source, request, mission, part, archive = packaged_source(tmp_path)
+    if change == "package":
+        part.write_text("changed custom geometry")
+    elif change == "archive":
+        archive.write_bytes(b"changed original archive")
+    elif change == "extra_file":
+        (part.parent / "unexpected.dat").write_text("unexpected package file")
+    else:
+        state = read_json(source.directory / "state.json")
+        state["packages"] = ["../outside"]
+        write_json(source.directory / "state.json", state)
+    target = AssemblyTools(tmp_path / "new", source.catalog_root)
+    with pytest.raises(ValueError, match="Checkpoint"):
+        seed_checkpoint(target, source.directory, mission, "codex", "snapshot", request)
+    assert not (target.directory / "state.json").exists()
+
+
+def test_legacy_unbound_assets_are_snapshotted_without_claiming_historical_validation(tmp_path):
+    source, request, mission, _, _ = packaged_source(tmp_path)
+    state = read_json(source.directory / "state.json")
+    state.pop("checkpoint_assets")
+    write_json(source.directory / "state.json", state)
+    target = AssemblyTools(tmp_path / "new", source.catalog_root)
+    result = seed_checkpoint(target, source.directory, mission, "codex", "snapshot", request)
+    assert not result["asset_transfer"]["source_assets_bound"]
+    assert result["acceptance"] == "unverified"
+    assert read_json(target.directory / "state.json")["checkpoint_assets"]
+
+
+@pytest.mark.parametrize("fault", [None, "bound", "custom_resource", "unknown_package"])
+def test_only_archive_proven_empty_legacy_imports_can_be_reconstructed(tmp_path, fault):
+    from zipfile import ZipFile
+    source, request, mission, _, archive = packaged_source(tmp_path)
+    state = read_json(source.directory / "state.json")
+    state.pop("checkpoint_assets")
+    state["packages"] = ["packages/import" if fault != "unknown_package" else "packages/missing"]
+    if fault == "bound":
+        state["checkpoint_assets"] = []
+    elif fault == "custom_resource":
+        with ZipFile(archive, "a") as stream:
+            stream.writestr("CustomParts/parts/missing.dat", "0 Required custom dependency")
+    write_json(source.directory / "state.json", state)
+    before = digest(source.directory / "state.json")
+    target = AssemblyTools(tmp_path / "new", source.catalog_root)
+    if fault:
+        with pytest.raises(ValueError, match="package directory is missing"):
+            seed_checkpoint(target, source.directory, mission, "codex", "snapshot", request)
+        assert not (target.directory / "state.json").exists()
+    else:
+        result = seed_checkpoint(target, source.directory, mission, "codex", "snapshot", request)
+        assert result["asset_transfer"]["reconstructed_empty_imports"] == ["packages/import"]
+        assert not result["asset_transfer"]["source_assets_bound"]
+        assert (target.directory / "packages/import").is_dir()
+        assert AssemblyTools(target.directory, target.catalog_root).assembly.graph() == target.assembly.graph()
+    assert digest(source.directory / "state.json") == before
+    assert not (source.directory / "packages/import").exists()
 
 
 def test_recovery_retires_only_incompatible_wheels_without_touching_source(tmp_path):
@@ -468,6 +653,7 @@ def test_recovery_withdraws_colliding_trial_without_changing_completed_chassis(t
     recheck_seed(scheduler, recovery)
     assert recovery["safe_boundary"]["status"] == "restored"
     assert len(recovery["safe_boundary"]["removed_unfinished_instances"]) == 2
+    assert recovery["safe_boundary"]["removed_unfinished_bindings"] == []
     assert recovery["carried_modules"] == ["chassis"]
     assert module_signature(target, "chassis") == signature
     assert target.assembly.revision == source.assembly.revision + 1

@@ -211,3 +211,70 @@ def test_mount_proposals_are_bounded_and_keep_original_observation_and_base_revi
     assert len(retained["4"]["proposals"]) == 3 and retained["4"]["proposals_omitted"] == 3
     assert not planning_evidence(observations, revision=9)["mount_searches"]["4"]["revision_matches"]
     assert len(result["proposals"]) == 6
+
+
+def test_expansion_discovery_and_provenance_survive_recent_history():
+    from car2lego3d.assembly_inspection import planning_evidence
+    observations = {"0": dict(ok=True, tool="query_expanders", result=dict(expanders=[dict(id="plate_panel.v1")])),
+        "1": dict(ok=True, tool="expand_module", result=dict(revision=1, instance="root/panel",
+            expander="plate_panel.v1", parameters=dict(length_studs=8), part_count=6,
+            manifest=dict(file="module-expansions/panel.json")))}
+    evidence = planning_evidence(observations, revision=2)
+    assert evidence["generators"]["ids"] == ["plate_panel.v1"]
+    assert evidence["generators"]["pointer"] == "/0/result"
+    assert evidence["expansions"]["root/panel"]["part_count"] == 6
+    assert not evidence["expansions"]["root/panel"]["revision_matches"]
+
+
+def test_large_query_history_has_fixed_inline_budget_and_retains_active_native_ports():
+    from copy import deepcopy
+    import json
+    from car2lego3d.assembly_inspection import EVIDENCE_CHARACTERS
+
+    observations = {str(i): dict(ok=True, tool="query_part", result=dict(part=f"{i}.dat",
+        ports=[dict(id=str(j), kind="stud", position=[j * 20, 0, 0], direction=[0, 1, 0])
+               for j in range(20)])) for i in range(500)}
+    original = deepcopy(observations)
+    evidence = planning_evidence(observations, active_parts=["0.dat"])
+    assert len(json.dumps(evidence, ensure_ascii=False)) <= EVIDENCE_CHARACTERS
+    assert evidence["parts"]["0.dat"]["ports"] == observations["0"]["result"]["ports"]
+    assert "499.dat" in evidence["parts"] and len(evidence["parts"]) == 12
+    assert evidence["memory_window"]["omitted"]["parts"] == 488
+    assert evidence["memory_window"]["full_resource"] == "observations"
+    assert observations == original
+
+
+def test_oversize_query_and_search_keep_exact_resource_pointers_without_fake_port_evidence():
+    import json
+    from car2lego3d.assembly_inspection import EVIDENCE_CHARACTERS
+
+    observations = {"a/b~0": dict(ok=True, tool="query_part", result=dict(part="large.dat",
+        status="unverified", ports=[dict(id=str(i), extra="x" * 100) for i in range(1000)])),
+        "2": dict(ok=True, tool="retrieve", result=dict(modules=[dict(id=str(i), text="x" * 1000)
+                                                               for i in range(200)]))}
+    evidence = planning_evidence(observations)
+    part = evidence["parts"]["large.dat"]
+    assert "ports" not in part and part["status"] == "unverified"
+    assert part["pointer"] == "/a~1b~00/result" and part["full_resource"] == "observations"
+    assert evidence["retrievals"]["2"]["pointer"] == "/2/result"
+    assert evidence["memory_window"]["summarized"] == dict(parts=1, retrievals=1)
+    assert len(json.dumps(evidence)) <= EVIDENCE_CHARACTERS
+
+
+def test_recent_part_requery_refreshes_recall_without_duplicating_old_evidence():
+    observations = {str(i): dict(ok=True, tool="query_part", result=dict(part=f"{i}.dat", ports=[]))
+                    for i in range(30)}
+    observations["31"] = dict(ok=True, tool="query_part", result=dict(part="0.dat", status="unverified"))
+    evidence = planning_evidence(observations)
+    assert evidence["parts"]["0.dat"] == dict(step="31", part="0.dat", status="unverified")
+    assert "1.dat" not in evidence["parts"]
+    assert evidence["memory_window"]["omitted"]["parts"] == 18
+
+
+def test_budgeted_module_plan_preserves_its_own_resource_pointer():
+    observations = {"3": dict(ok=True, tool="apply_module_plan", result=dict(plan_id="plan", revision=1,
+        resource="module_plans", pointer="/plan", extra="x" * 20000))}
+    evidence = planning_evidence(observations, revision=1)
+    row = evidence["module_plans"]["plan"]
+    assert row["full_resource"] == "module_plans" and row["pointer"] == "/plan"
+    assert row["revision_matches"] and row["inline_details_omitted"]

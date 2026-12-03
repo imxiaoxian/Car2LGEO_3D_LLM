@@ -1,5 +1,6 @@
 """One recursive geometry resolver for native and packaged LDraw parts."""
 from pathlib import Path
+from hashlib import sha256
 import json
 
 import numpy as np
@@ -76,11 +77,12 @@ class PartLibrary:
             self.geometry_warnings.update(cached[4])
             return cached[:2]
         path = self.resolve(name)
-        dependencies = {str(path): digest(path)}
+        raw = path.read_bytes()
+        dependencies = {str(path): sha256(raw).hexdigest()}
         triangles, colors, ignored, warnings = [], [], {}, {}
         if ('primitive', name) in self.geometry_warnings:
             warnings[('primitive', name)] = self.geometry_warnings[('primitive', name)]
-        for number, line in enumerate(path.read_text(encoding='utf-8-sig', errors='strict').splitlines(), 1):
+        for number, line in enumerate(raw.decode('utf-8-sig', errors='strict').splitlines(), 1):
             tokens = line.split()
             if not tokens or tokens[0] == '0':
                 continue

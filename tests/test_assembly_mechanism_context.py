@@ -41,6 +41,9 @@ def test_current_joints_survive_instance_truncation_and_later_reads(scoped_agent
     summary = payload["graph_summary"]
     assert summary["omitted_instances"] > 0
     assert carrier not in {node["id"] for node in summary["instances"]}
+    module, = summary["module_roots"]
+    assert module["instance"] == carrier and module["parts"] == module["joints"] == 1
+    assert module["pointer"] == "/instances/0" and module["full_resource"] == "graph"
     assert summary["joints"] == tools.assembly.graph()["joints"] == {carrier: joint}
     assert payload["state"]["revision"] == 2
 
@@ -50,6 +53,24 @@ def test_current_joints_survive_instance_truncation_and_later_reads(scoped_agent
     assert fresh["graph_summary"]["joints"] == {carrier: changed}
     assert fresh["state"]["revision"] == 3
     assert summary["joints"][carrier]["limits"] == [-30, 30]
+
+
+def test_module_roots_include_recorded_interfaces_without_inheriting_acceptance(scoped_agent):
+    agent, matrix = scoped_agent, np.eye(4).tolist()
+    tools = agent.tools
+    created = tools.call("edit", dict(revision=0, operations=[dict(op="module", name="floor.ldr",
+        matrix=matrix, alias="floor"), dict(op="add", parent="@floor", part="3001.dat", matrix=matrix)]))
+    root = created["result"]["aliases"]["floor"]
+    tools.module_plans["plan"] = dict(revision=1, modules=dict(floor=dict(instance=root,
+        interfaces=dict(mount=dict(instance=root + "/part", port="1")))))
+    assert tools.call("edit", dict(revision=1, operations=[dict(op="add", part="3001.dat", matrix=matrix)]))["ok"]
+    payload = unpack_payload(agent.context([], 20))
+    row, = payload["graph_summary"]["module_roots"]
+    assert payload["graph_summary"]["revision"] == 2 and row["parts"] == 1
+    recorded = row["recorded_plan"]
+    assert recorded["revision"] == 1 and recorded["interfaces"]["mount"]["port"] == "1"
+    assert recorded["pointer"] == "/plan/modules/floor"
+    assert "recheck" in recorded["acceptance"]
 
 
 def test_module_task_summary_survives_intervening_reads_without_claiming_acceptance(scoped_agent):
